@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"math/rand"
 	"net/http"
 	"os"
 	"sort"
@@ -112,6 +114,10 @@ type chatCompletionReq struct {
 	MaxTokens           int            `json:"max_tokens,omitempty"`
 	MaxCompletionTokens int            `json:"max_completion_tokens,omitempty"`
 	ReasoningEffort     string         `json:"reasoning_effort,omitempty"`
+	Temperature         *float64       `json:"temperature,omitempty"`
+	TopP                *float64       `json:"top_p,omitempty"`
+	RepeatPenalty       *float64       `json:"repeat_penalty,omitempty"`
+	PresencePenalty     *float64       `json:"presence_penalty,omitempty"`
 }
 
 func runServe(addr string, m *inkling2.Model, tok *tokenizer.TextTokenizer, eos, defaultMaxN, maxCtx int, defaultThink, kvCache string) error {
@@ -958,6 +964,38 @@ func (s *apiServer) handleChatCompletions(w http.ResponseWriter, r *http.Request
 	genStart := time.Now()
 	var genLogged time.Time
 	var specSteps, specDrafted, specAccepted int
+	repeatPenalty := 1.08
+	if req.RepeatPenalty != nil {
+		repeatPenalty = *req.RepeatPenalty
+	}
+	presencePenalty := 0.0
+	if req.PresencePenalty != nil {
+		presencePenalty = *req.PresencePenalty
+	}
+	temp := 0.0
+	if req.Temperature != nil {
+		temp = *req.Temperature
+	}
+	topP := 0.95
+	if req.TopP != nil {
+		topP = *req.TopP
+	}
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	var logitsBuf []float32
+	genStartPos := len(s.cachedTokens)
+	recentWindow := func() []int {
+		if genCount <= 0 || len(s.cachedTokens) <= genStartPos {
+			return nil
+		}
+		start := len(s.cachedTokens) - 128
+		if start < genStartPos {
+			start = genStartPos
+		}
+		return s.cachedTokens[start:]
+	}
+	pickToken := func(lg []float32, extraRecent []int) int {
+		return sampleToken(lg, recentWindow(), extraRecent, repeatPenalty, presencePenalty, temp, topP, rng, &logitsBuf)
+	}
 	fmt.Fprintf(os.Stderr, "gen start  ctx %d/%d  max %d tok\n", s.m.Pos(), s.maxCtx, maxGen)
 
 	for genCount < maxGen {
@@ -968,7 +1006,7 @@ func (s *apiServer) handleChatCompletions(w http.ResponseWriter, r *http.Request
 			finishReason = "length"
 			break
 		}
-		next := argmax(logits)
+		next := pickToken(logits, nil)
 
 		if next == s.eos || next == tokModelEndSampling {
 			genCount++
@@ -1011,7 +1049,7 @@ func (s *apiServer) handleChatCompletions(w http.ResponseWriter, r *http.Request
 			acceptLen := 1
 			nextLogits := logitsAll[0]
 			for j := 0; j < len(draft); j++ {
-				if argmax(logitsAll[j]) != draft[j] {
+				if pickToken(logitsAll[j], draft[:j]) != draft[j] {
 					break
 				}
 				acceptLen++
@@ -1105,4 +1143,132 @@ func (s *apiServer) handleChatCompletions(w http.ResponseWriter, r *http.Request
 			"total_tokens":      len(promptTokens) + genCount,
 		},
 	})
+}
+
+func sampleToken(logits []float32, recent, extraRecent []int, repeatPenalty, presencePenalty, temp, topP float64, rng *rand.Rand, buf *[]float32) int {
+	if len(logits) == 0 {
+		return 0
+	}
+	hasPenalty := (repeatPenalty > 1.0 || presencePenalty != 0.0) && (len(recent) > 0 || len(extraRecent) > 0)
+	if !hasPenalty && temp <= 0 {
+		return argmax(logits)
+	}
+	if cap(*buf) < len(logits) {
+		*buf = make([]float32, len(logits))
+	} else {
+		*buf = (*buf)[:len(logits)]
+	}
+	work := *buf
+	copy(work, logits)
+
+	if hasPenalty {
+		rp := float32(repeatPenalty)
+		pp := float32(presencePenalty)
+		var seen [160]int
+		nSeen := 0
+		addList := func(ids []int) {
+			for _, id := range ids {
+				dup := false
+				for k := 0; k < nSeen; k++ {
+					if seen[k] == id {
+						dup = true
+						break
+					}
+				}
+				if !dup && nSeen < len(seen) {
+					seen[nSeen] = id
+					nSeen++
+				}
+			}
+		}
+		addList(recent)
+		addList(extraRecent)
+		for _, id := range seen[:nSeen] {
+			if id < 0 || id >= len(work) {
+				continue
+			}
+			v := work[id]
+			if rp > 1.0 {
+				if v > 0 {
+					v /= rp
+				} else {
+					v *= rp
+				}
+			}
+			if pp != 0.0 {
+				v -= pp
+			}
+			work[id] = v
+		}
+	}
+
+	if temp <= 0 {
+		return argmax(work)
+	}
+
+	type cand struct {
+		id int
+		v  float32
+	}
+	const topK = 64
+	var top [topK]cand
+	nTop := 0
+	minIdx := 0
+	for i, v := range work {
+		if nTop < topK {
+			top[nTop] = cand{i, v}
+			if v < top[minIdx].v {
+				minIdx = nTop
+			}
+			nTop++
+		} else if v > top[minIdx].v {
+			top[minIdx] = cand{i, v}
+			minIdx = 0
+			for k := 1; k < topK; k++ {
+				if top[k].v < top[minIdx].v {
+					minIdx = k
+				}
+			}
+		}
+	}
+	sort.Slice(top[:nTop], func(i, j int) bool { return top[i].v > top[j].v })
+	invT := 1.0 / temp
+	maxV := float64(top[0].v)
+	probs := make([]float64, nTop)
+	sum := 0.0
+	for i := 0; i < nTop; i++ {
+		p := math.Exp((float64(top[i].v) - maxV) * invT)
+		probs[i] = p
+		sum += p
+	}
+	if sum <= 0 {
+		return top[0].id
+	}
+	cutoff := nTop
+	if topP > 0 && topP < 1.0 {
+		cum := 0.0
+		for i := 0; i < nTop; i++ {
+			probs[i] /= sum
+			cum += probs[i]
+			if cum >= topP {
+				cutoff = i + 1
+				break
+			}
+		}
+		sum = cum
+	} else {
+		for i := 0; i < nTop; i++ {
+			probs[i] /= sum
+		}
+		sum = 1.0
+	}
+	r := rng.Float64() * sum
+	acc := 0.0
+	for i := 0; i < cutoff; i++ {
+		acc += probs[i]
+		if r <= acc {
+			return top[i].id
+		}
+	}
+	return top[0].id
 }
