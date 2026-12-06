@@ -830,7 +830,7 @@ var ggufPrefillBatch = true
 
 // ggufPrefillChunk is the GGUF batch width. An expert is selected at most once
 // per token, so nb stays within METAL_GGUF_NB_MAX.
-var ggufPrefillChunk = 128
+var ggufPrefillChunk = 256
 
 // ggufBatchIndirectMoE selects the decode indirect MoE kernel per token.
 // The multi-token kernels are faster and are the default.
@@ -995,13 +995,15 @@ func (m *Model) PrefillContext(ctx context.Context, tokens []int, tick func(done
 					if pass > 0 {
 						m.gpuPipeNextPass(true)
 					}
-					for ip := l.CoreStart; ip < l.CoreEnd; ip++ {
-						slot := ip
-						if pass > 0 {
-							slot = t.Layers + (pass-1)*(l.CoreEnd-l.CoreStart) + (ip - l.CoreStart)
-						}
-						if err := m.runGPUPipeLayer(false, pass, ip, slot, B, startPos, taus); err != nil {
-							return nil, err
+					if !m.runGPUPipeCorePass(pass, B, startPos, taus) {
+						for ip := l.CoreStart; ip < l.CoreEnd; ip++ {
+							slot := ip
+							if pass > 0 {
+								slot = t.Layers + (pass-1)*(l.CoreEnd-l.CoreStart) + (ip - l.CoreStart)
+							}
+							if err := m.runGPUPipeLayer(false, pass, ip, slot, B, startPos, taus); err != nil {
+								return nil, err
+							}
 						}
 					}
 					m.logPhase(start, len(tokens), chunkIdx, nChunks, fmt.Sprintf("core pass %d/%d", pass+1, l.NumPasses), phaseAt)

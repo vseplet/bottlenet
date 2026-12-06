@@ -23,6 +23,7 @@ static id<MTLComputePipelineState> g_p_bf16_multi = nil;
 static id<MTLComputePipelineState> g_p_nvfp4_multi = nil;
 static id<MTLComputePipelineState> g_p_nvfp4_qmv = nil;
 static id<MTLComputePipelineState> g_p_situ = nil;
+static id<MTLComputePipelineState> g_p_situ_ind = nil;
 static id<MTLComputePipelineState> g_p_wsum = nil;
 static id<MTLComputePipelineState> g_p_attn = nil;
 static id<MTLComputePipelineState> g_p_ggml_ind[64];
@@ -1057,6 +1058,21 @@ kernel void situ_batch(
     dst[gid] = (p.gate_beta * tanh(g / p.gate_beta) * sig) * (p.up_beta * tanh(u / p.up_beta));
 }
 
+kernel void situ_batch_ind(
+    device const float *gate_up [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant SituParams &p [[buffer(2)]],
+    device const uint *ind [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = ind[9];
+    if (gid >= total) return;
+    float g = gate_up[2 * gid];
+    float u = gate_up[2 * gid + 1];
+    float sig = 1.0f / (1.0f + exp(-g));
+    dst[gid] = (p.gate_beta * tanh(g / p.gate_beta) * sig) * (p.up_beta * tanh(u / p.up_beta));
+}
+
 struct WSumParams {
     int k;
     int hidden;
@@ -1507,6 +1523,7 @@ struct GPUExpertDesc {
         g_p_nvfp4_multi = make_pipeline(lib, @"nvfp4_mat_multi");
         g_p_nvfp4_qmv = make_pipeline(lib, @"nvfp4_qmv_mma");
         g_p_situ = make_pipeline(lib, @"situ_batch");
+        g_p_situ_ind = make_pipeline(lib, @"situ_batch_ind");
         g_p_wsum = make_pipeline(lib, @"weighted_sum_batch");
         g_p_attn = make_pipeline(lib, @"bf16_attn_gated");
         g_p_q4_attn_batch = make_pipeline(lib, @"q4_attn_batch");
@@ -1872,7 +1889,7 @@ int metal_run_moe_nvfp4(const MetalNVFP4Expert *experts, int n_exp,
                         const int *tok_pos, const float *tok_wt, int k) {
     (void)tok_pos; (void)tok_wt; (void)k;
     if (!g_dev || !g_p_nvfp4_qmv || !g_p_situ) return 0;
-    if (!experts || n_exp <= 0 || n_exp > 128 || n_tok <= 0 || n_tok > 128) return 0;
+    if (!experts || n_exp <= 0 || n_exp > 128 || n_tok <= 0 || n_tok > 256) return 0;
     if (hidden <= 0 || inter <= 0 || hidden > 4096 || inter > 4096) return 0;
     if ((hidden & 127) || (inter & 127)) return 0;
     typedef struct { int exp, bi0, nb; } Tile;
@@ -2558,7 +2575,7 @@ int metal_run_moe_gguf_pipe(const MetalGGUFExpert *experts, int n_exp,
                             int n_tok, int hidden, int inter, float gate_beta, float up_beta,
                             const int *tok_pos, const float *tok_wt, int k,
                             void (*post_fn)(void *enc, void *ctx), void *post_ctx) {
-    if (!g_dev || !pipe_buf || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 128) return 0;
+    if (!g_dev || !pipe_buf || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 256) return 0;
     if (hidden <= 0 || inter <= 0 || hidden > 4096 || inter > 4096) return 0;
     if (!tok_pos || !tok_wt || k <= 0 || k > 16) return 0;
     id<MTLBuffer> pb = (__bridge id<MTLBuffer>)pipe_buf;
@@ -2571,7 +2588,7 @@ int metal_run_moe_gguf(const MetalGGUFExpert *experts, int n_exp,
                        const float **xs, float **outs, int n_tok,
                        int hidden, int inter, float gate_beta, float up_beta,
                        const int *tok_pos, const float *tok_wt, int k) {
-    if (!g_dev || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 128) return 0;
+    if (!g_dev || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 256) return 0;
     if (hidden <= 0 || inter <= 0 || hidden > 4096 || inter > 4096) return 0;
     if (!tok_pos || !tok_wt || k <= 0 || k > 16) return 0;
     if (metal_run_moe_gguf_id_ex(experts, n_exp, xs, outs, nil, 0, 0,
@@ -2757,7 +2774,7 @@ int metal_run_attn_batch(const float **qs, const float **rs, const float **sinks
                          int n_q, int heads, int kv_heads, int head_dim,
                          int is_swa, int window, int base_pos, float inv_sqrt_d) {
     if (!g_dev || !g_p_q4_attn_batch || !g_p_bf16_attn_batch) return 0;
-    if (n_q <= 0 || n_q > 128 || heads <= 0 || kv_heads <= 0 || head_dim != 128) return 0;
+    if (n_q <= 0 || n_q > 256 || heads <= 0 || kv_heads <= 0 || head_dim != 128) return 0;
     if (heads % kv_heads != 0 || d_rel < 0 || d_rel > 32) return 0;
     if (!k_buf || !v_buf) return 0;
     if (rel_limit < 0) return 0;
@@ -2845,6 +2862,16 @@ id<MTLCommandQueue> metal_get_queue(void) { return g_queue; }
 id<MTLBuffer> metal_get_fp8_lut(void) { return g_fp8_lut; }
 id<MTLBuffer> metal_get_ue8m0_lut(void) { return g_ue8m0_lut; }
 id<MTLComputePipelineState> metal_get_situ_pso(void) { return g_p_situ; }
+id<MTLComputePipelineState> metal_get_situ_ind_pso(void) { return g_p_situ_ind; }
+id<MTLComputePipelineState> metal_get_mm32_pso(int ggml_type) {
+    if (ggml_type < 0 || ggml_type >= 64) return nil;
+    return g_p_ggml_mm32[ggml_type];
+}
+id<MTLComputePipelineState> metal_get_moe_reduce_pso(void) { return g_p_moe_reduce; }
+id<MTLBuffer> metal_get_gguf_scratch_buf(size_t need) {
+    if (!ensure_gguf_scratch(need)) return nil;
+    return g_gguf_scratch;
+}
 id<MTLComputePipelineState> metal_get_wsum_pso(void) { return g_p_wsum; }
 id<MTLComputePipelineState> metal_get_attn_pso(void) { return g_p_attn; }
 

@@ -171,6 +171,16 @@ int metal_core_pipe_run_moe_post(const GPUCoreConfig *cfg,
                                  int n_tok,
                                  const int *tok_pos,
                                  const float *tok_wt);
+int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
+                               const GPUCoreLayer *layers,
+                               const GPUCoreSlot *slots,
+                               int n_layers,
+                               void **expert_res_handles,
+                               int n_expert_res,
+                               int n_tok,
+                               int pos0,
+                               const float *taus,
+                               int has_msg);
 
 int metal_outer_attn_router(const GPUCoreConfig *cfg,
                             const GPUCoreLayer *L,

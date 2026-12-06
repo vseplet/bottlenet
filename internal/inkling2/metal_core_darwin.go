@@ -713,7 +713,7 @@ func (m *Model) gpuPipeBegin(curs [][]float32, blockss [][][]float32) error {
 		return fmt.Errorf("gpu pipe: not initialized")
 	}
 	B := len(curs)
-	if B <= 0 || B > 128 {
+	if B <= 0 || B > 256 {
 		return fmt.Errorf("gpu pipe: invalid batch %d", B)
 	}
 	hidden := m.c.Text.HiddenSize
@@ -990,6 +990,55 @@ func (m *Model) runGPUPipeLayer(isOuter bool, pass, phys, slot int, B int, start
 	}
 	m.Prof.CoreMoe += time.Since(tMoe)
 	return nil
+}
+
+func (m *Model) runGPUPipeCorePass(pass, B, startPos int, taus []float32) bool {
+	st := m.gpuCore
+	if st == nil || !st.ready || len(st.layers) == 0 {
+		return false
+	}
+	l := m.c.Text.Loop
+	nCore := l.CoreEnd - l.CoreStart
+	if len(st.layers) != nCore || m.layers[l.CoreStart].ExpertKind != KindGGML {
+		return false
+	}
+	last := startPos + B - 1
+	for li := 0; li < nCore; li++ {
+		slot := l.CoreStart + li
+		if pass > 0 {
+			slot = m.c.Text.Layers + (pass-1)*nCore + li
+		}
+		lc := m.caches[slot]
+		ac := lc.Attn
+		if ac.KVQ4Bytes > 0 {
+			ac.EnsureQ4Cap(last)
+			st.slots[pass*nCore+li].kv_k_buf = ac.kq4Buf.handle
+			st.slots[pass*nCore+li].kv_v_buf = ac.vq4Buf.handle
+			st.slots[pass*nCore+li].is_q4 = 1
+			st.slots[pass*nCore+li].kv_q4_bytes = C.int(ac.KVQ4Bytes)
+		} else {
+			if !ac.IsSWA {
+				ac.EnsureBF16Cap(last)
+			}
+			st.slots[pass*nCore+li].kv_k_buf = ac.kBuf.handle
+			st.slots[pass*nCore+li].kv_v_buf = ac.vBuf.handle
+			st.slots[pass*nCore+li].is_q4 = 0
+		}
+		ac.Len = last + 1
+	}
+	var resPtr *unsafe.Pointer
+	if len(st.resHandles) > 0 {
+		resPtr = &st.resHandles[0]
+	}
+	hasMsg := C.int(0)
+	if pass > 0 {
+		hasMsg = 1
+	}
+	return C.metal_core_pipe_run_layers(
+		&st.cfg, &st.layers[0], &st.slots[pass*nCore], C.int(nCore),
+		resPtr, C.int(len(st.resHandles)),
+		C.int(B), C.int(startPos), (*C.float)(unsafe.Pointer(&taus[0])), hasMsg,
+	) != 0
 }
 
 func (m *Model) runGPUOuterAttnRouter(slot, phys int, cur []float32, blocks *[][]float32, pos int, tau float32,

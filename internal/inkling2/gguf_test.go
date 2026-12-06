@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGGUFOpenAndConfig(t *testing.T) {
@@ -610,4 +611,80 @@ func cosineF32(a, b []float32) float64 {
 		return 0
 	}
 	return dot / (math.Sqrt(na) * math.Sqrt(nb))
+}
+
+func TestGGUFMTPAcceptance(t *testing.T) {
+	if os.Getenv("INKLING_TEST_MTP") != "1" {
+		t.Skip("set INKLING_TEST_MTP=1")
+	}
+	ggufPath := "../../models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ2_XXS.gguf"
+	cfgPath := "../../models/Inkling-2-Mini/config.json"
+	mtpPath := "../../models/Inkling-2-Mini/mtp.safetensors"
+	gs, err := OpenGGUF(ggufPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gs.Close()
+	c, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := OpenModel(gs, gs.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfigureMemory(12 << 30); err != nil {
+		t.Fatal(err)
+	}
+	m.CaptureTargets = true
+	mtp, err := OpenMTPWithConfig(mtpPath, c.MTP, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	basePrompt := []int{371, 151451, 149879, 151194, 149884, 128975, 220, 371}
+	prompt := make([]int, 256)
+	for i := range prompt {
+		prompt[i] = basePrompt[i%len(basePrompt)]
+	}
+	var logits []float32
+	for pos, id := range prompt {
+		logits, err = m.Step(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mtp.WriteContextKV(m.LastTargets, pos); err != nil {
+			t.Fatal(err)
+		}
+	}
+	anchor := argmaxF32(logits)
+	anchorPos := len(prompt)
+	var draftDur time.Duration
+	var stepDur time.Duration
+	match0 := 0
+	rounds := 16
+	for r := 0; r < rounds; r++ {
+		t0 := time.Now()
+		logits, err = m.Step(anchor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stepDur += time.Since(t0)
+		if err := mtp.WriteContextKV(m.LastTargets, anchorPos); err != nil {
+			t.Fatal(err)
+		}
+		t1 := time.Now()
+		draft, err := mtp.DraftBlock(anchor, anchorPos, m.LastTargets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		draftDur += time.Since(t1)
+		nextTrue := argmaxF32(logits)
+		if len(draft) > 0 && draft[0] == nextTrue {
+			match0++
+		}
+		anchor = nextTrue
+		anchorPos++
+	}
+	t.Logf("GGUF MTP: match0=%d/%d avg_step=%.1fms avg_draft=%.1fms",
+		match0, rounds, float64(stepDur.Milliseconds())/float64(rounds), float64(draftDur.Milliseconds())/float64(rounds))
 }

@@ -304,7 +304,7 @@ func metalRunMoEVerify(items []verifyExpInput, xs, outs [][]float32, hidden, int
 
 func buildMetalGGUFExperts(items []verifyExpInput, nTok int) (*[128]C.MetalGGUFExpert, bool) {
 	nExp := len(items)
-	if nExp == 0 || nExp > 128 || nTok <= 0 || nTok > 128 || !initMetal() {
+	if nExp == 0 || nExp > 128 || nTok <= 0 || nTok > 256 || !initMetal() {
 		return nil, false
 	}
 	for _, it := range items {
@@ -358,7 +358,7 @@ func buildMetalGGUFExperts(items []verifyExpInput, nTok int) (*[128]C.MetalGGUFE
 func metalRunMoEGGUF(items []verifyExpInput, xs, outs [][]float32, tokPos [][]int, tokWts [][]float32, hidden, inter int, gateBeta, upBeta float32) bool {
 	nExp := len(items)
 	nTok := len(xs)
-	if nExp == 0 || nExp > 128 || nTok <= 0 || nTok > 128 || !initMetal() {
+	if nExp == 0 || nExp > 128 || nTok <= 0 || nTok > 256 || !initMetal() {
 		return false
 	}
 	if len(tokPos) != nTok || len(tokWts) != nTok {
@@ -421,7 +421,7 @@ func metalRunMoEGGUF(items []verifyExpInput, xs, outs [][]float32, tokPos [][]in
 func metalRunMoENVFP4(items []verifyExpInput, xs, outs [][]float32, tokPos [][]int, tokWts [][]float32, hidden, inter int, gateBeta, upBeta float32) bool {
 	nExp := len(items)
 	nTok := len(xs)
-	if nExp == 0 || nExp > 128 || nTok <= 0 || nTok > 128 || !initMetal() {
+	if nExp == 0 || nExp > 128 || nTok <= 0 || nTok > 256 || !initMetal() {
 		return false
 	}
 	cexp := (*[128]C.MetalNVFP4Expert)(C.malloc(C.size_t(nExp) * C.size_t(unsafe.Sizeof(C.MetalNVFP4Expert{}))))

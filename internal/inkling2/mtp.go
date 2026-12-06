@@ -67,7 +67,11 @@ type MTPModel struct {
 }
 
 func OpenMTP(path string, target *Model) (*MTPModel, error) {
-	if target.c.MTP == nil {
+	return OpenMTPWithConfig(path, target.c.MTP, target)
+}
+
+func OpenMTPWithConfig(path string, mtpCfg *MTPConfig, target *Model) (*MTPModel, error) {
+	if mtpCfg == nil {
 		return nil, fmt.Errorf("config has no mtp_config")
 	}
 	st, err := safetensors.Open(path)
@@ -76,7 +80,7 @@ func OpenMTP(path string, target *Model) (*MTPModel, error) {
 	}
 	defer st.Close()
 
-	mc := *target.c.MTP
+	mc := *mtpCfg
 	if mc.NormEps == 0 {
 		mc.NormEps = target.c.Text.NormEps
 	}
