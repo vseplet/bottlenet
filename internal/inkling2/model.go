@@ -830,7 +830,7 @@ var ggufPrefillBatch = true
 
 // ggufPrefillChunk is the GGUF batch width. An expert is selected at most once
 // per token, so nb stays within METAL_GGUF_NB_MAX.
-var ggufPrefillChunk = 512
+var ggufPrefillChunk = 1024
 
 // ggufBatchIndirectMoE selects the decode indirect MoE kernel per token.
 // The multi-token kernels are faster and are the default.

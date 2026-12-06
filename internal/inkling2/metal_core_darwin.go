@@ -713,7 +713,7 @@ func (m *Model) gpuPipeBegin(curs [][]float32, blockss [][][]float32) error {
 		return fmt.Errorf("gpu pipe: not initialized")
 	}
 	B := len(curs)
-	if B <= 0 || B > 512 {
+	if B <= 0 || B > 1024 {
 		return fmt.Errorf("gpu pipe: invalid batch %d", B)
 	}
 	hidden := m.c.Text.HiddenSize

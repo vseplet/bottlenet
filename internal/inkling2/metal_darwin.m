@@ -1435,11 +1435,16 @@ kernel void q4_attn_batch(
             if (ki < nk) {
                 int kp_pos = k0 + ki;
                 device const uchar *kb = k_cache + (size_t)kp_pos * kv_stride + (size_t)kvh * head_bytes + (size_t)blk * 18;
-                half khd = as_type<half>((ushort)(ushort(kb[0]) | (ushort(kb[1]) << 8)));
-                for (int j = 0; j < 16; j++) {
-                    uchar q = kb[2 + j];
-                    ktile[(di + j) * 32 + ki] = half(int(q & 15) - 8) * khd;
-                    ktile[(di + 16 + j) * 32 + ki] = half(int(q >> 4) - 8) * khd;
+                half khd = *(device const half *)kb;
+                device const ushort *ks = (device const ushort *)(kb + 2);
+                for (int j = 0; j < 8; j++) {
+                    ushort w = ks[j];
+                    uchar q0b = uchar(w & 0xFF);
+                    uchar q1b = uchar(w >> 8);
+                    ktile[(di + j * 2 + 0) * 32 + ki] = half(int(q0b & 15) - 8) * khd;
+                    ktile[(di + j * 2 + 1) * 32 + ki] = half(int(q1b & 15) - 8) * khd;
+                    ktile[(di + 16 + j * 2 + 0) * 32 + ki] = half(int(q0b >> 4) - 8) * khd;
+                    ktile[(di + 16 + j * 2 + 1) * 32 + ki] = half(int(q1b >> 4) - 8) * khd;
                 }
             } else {
                 for (int j = 0; j < 32; j++) ktile[(di + j) * 32 + ki] = 0.0h;
@@ -1452,11 +1457,16 @@ kernel void q4_attn_batch(
             if (ki < nk) {
                 int kp_pos = k0 + ki;
                 device const uchar *vb = v_cache + (size_t)kp_pos * kv_stride + (size_t)kvh * head_bytes + (size_t)blk * 18;
-                half vhd = as_type<half>((ushort)(ushort(vb[0]) | (ushort(vb[1]) << 8)));
-                for (int j = 0; j < 16; j++) {
-                    uchar q = vb[2 + j];
-                    kvtile[ki][di + j] = half(int(q & 15) - 8) * vhd;
-                    kvtile[ki][di + 16 + j] = half(int(q >> 4) - 8) * vhd;
+                half vhd = *(device const half *)vb;
+                device const ushort *vs = (device const ushort *)(vb + 2);
+                for (int j = 0; j < 8; j++) {
+                    ushort w = vs[j];
+                    uchar q0b = uchar(w & 0xFF);
+                    uchar q1b = uchar(w >> 8);
+                    kvtile[ki][di + j * 2 + 0] = half(int(q0b & 15) - 8) * vhd;
+                    kvtile[ki][di + j * 2 + 1] = half(int(q1b & 15) - 8) * vhd;
+                    kvtile[ki][di + 16 + j * 2 + 0] = half(int(q0b >> 4) - 8) * vhd;
+                    kvtile[ki][di + 16 + j * 2 + 1] = half(int(q1b >> 4) - 8) * vhd;
                 }
             } else {
                 for (int j = 0; j < 32; j++) kvtile[ki][di + j] = 0.0h;
@@ -1889,7 +1899,7 @@ int metal_run_moe_nvfp4(const MetalNVFP4Expert *experts, int n_exp,
                         const int *tok_pos, const float *tok_wt, int k) {
     (void)tok_pos; (void)tok_wt; (void)k;
     if (!g_dev || !g_p_nvfp4_qmv || !g_p_situ) return 0;
-    if (!experts || n_exp <= 0 || n_exp > 128 || n_tok <= 0 || n_tok > 512) return 0;
+    if (!experts || n_exp <= 0 || n_exp > 128 || n_tok <= 0 || n_tok > 1024) return 0;
     if (hidden <= 0 || inter <= 0 || hidden > 4096 || inter > 4096) return 0;
     if ((hidden & 127) || (inter & 127)) return 0;
     typedef struct { int exp, bi0, nb; } Tile;
@@ -2298,7 +2308,7 @@ static int ensure_gguf_scratch(size_t need) {
     if (g_gguf_scratch && need <= g_gguf_scratch_cap) return 1;
     size_t cap = (size_t)32 << 20;
     while (cap < need) {
-        if (cap >= ((size_t)256 << 20)) return 0;
+        if (cap >= ((size_t)512 << 20)) return 0;
         cap *= 2;
     }
     id<MTLBuffer> b = [g_dev newBufferWithLength:cap options:MTLResourceStorageModeShared];
@@ -2575,7 +2585,7 @@ int metal_run_moe_gguf_pipe(const MetalGGUFExpert *experts, int n_exp,
                             int n_tok, int hidden, int inter, float gate_beta, float up_beta,
                             const int *tok_pos, const float *tok_wt, int k,
                             void (*post_fn)(void *enc, void *ctx), void *post_ctx) {
-    if (!g_dev || !pipe_buf || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 512) return 0;
+    if (!g_dev || !pipe_buf || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 1024) return 0;
     if (hidden <= 0 || inter <= 0 || hidden > 4096 || inter > 4096) return 0;
     if (!tok_pos || !tok_wt || k <= 0 || k > 16) return 0;
     id<MTLBuffer> pb = (__bridge id<MTLBuffer>)pipe_buf;
@@ -2588,7 +2598,7 @@ int metal_run_moe_gguf(const MetalGGUFExpert *experts, int n_exp,
                        const float **xs, float **outs, int n_tok,
                        int hidden, int inter, float gate_beta, float up_beta,
                        const int *tok_pos, const float *tok_wt, int k) {
-    if (!g_dev || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 512) return 0;
+    if (!g_dev || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 1024) return 0;
     if (hidden <= 0 || inter <= 0 || hidden > 4096 || inter > 4096) return 0;
     if (!tok_pos || !tok_wt || k <= 0 || k > 16) return 0;
     if (metal_run_moe_gguf_id_ex(experts, n_exp, xs, outs, nil, 0, 0,
@@ -2774,7 +2784,7 @@ int metal_run_attn_batch(const float **qs, const float **rs, const float **sinks
                          int n_q, int heads, int kv_heads, int head_dim,
                          int is_swa, int window, int base_pos, float inv_sqrt_d) {
     if (!g_dev || !g_p_q4_attn_batch || !g_p_bf16_attn_batch) return 0;
-    if (n_q <= 0 || n_q > 512 || heads <= 0 || kv_heads <= 0 || head_dim != 128) return 0;
+    if (n_q <= 0 || n_q > 1024 || heads <= 0 || kv_heads <= 0 || head_dim != 128) return 0;
     if (heads % kv_heads != 0 || d_rel < 0 || d_rel > 32) return 0;
     if (!k_buf || !v_buf) return 0;
     if (rel_limit < 0) return 0;

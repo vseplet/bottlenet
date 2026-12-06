@@ -712,12 +712,14 @@ func TestVerifyBatchGPUSpeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.Prof = Profile{}
 	tStep := time.Now()
 	l1, err := m.Step(argmaxF32(l0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	stepMs := time.Since(tStep).Seconds() * 1000.0
+	t.Logf("Step(1) Prof=%+v", m.Prof)
 
 	// Compare VerifyBatchGPU on 5 tokens from snapshot
 	toks := []int{argmaxF32(l1), 371, 151451, 149879, 151194}
@@ -757,7 +759,7 @@ func TestPrefillProfile(t *testing.T) {
 	if err := m.ConfigureMemory(12 << 30); err != nil {
 		t.Fatal(err)
 	}
-	prompt := make([]int, 512)
+	prompt := make([]int, 1024)
 	for i := range prompt {
 		prompt[i] = 100 + (i * 137 % 50000)
 	}
@@ -766,5 +768,5 @@ func TestPrefillProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	dt := time.Since(t0).Seconds()
-	t.Logf("Prefill(512 diverse): %.2fs (%.1f tok/s) Prof=%+v", dt, 512.0/dt, m.Prof)
+	t.Logf("Prefill(1024 diverse): %.2fs (%.1f tok/s) Prof=%+v", dt, 1024.0/dt, m.Prof)
 }

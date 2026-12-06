@@ -54,7 +54,7 @@ int metal_run_moe_verify(const MetalVerifyExpert *experts, int n_exp,
                          const float **xs, float **outs, int n_tok,
                          int hidden, int inter, float gate_beta, float up_beta);
 
-#define METAL_GGUF_NB_MAX 512
+#define METAL_GGUF_NB_MAX 1024
 
 typedef struct {
     void *w13_raw;
