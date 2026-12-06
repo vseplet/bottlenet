@@ -425,7 +425,7 @@ func (m *Model) runLayer(slot, phys int, cur []float32, blocks *[][]float32, mes
 	var ids []int
 	var weights []float32
 
-	if false && isOuter && messages == nil {
+	if isOuter && messages == nil {
 		tA := time.Now()
 		ffnInp = make([]float32, t.HiddenSize)
 		if gIds, gWts, ok := m.runGPUOuterAttnRouter(slot, phys, cur, blocks, pos, tau, ffnInp, normed); ok {

@@ -641,11 +641,7 @@ func TestGGUFMTPAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	basePrompt := []int{371, 151451, 149879, 151194, 149884, 128975, 220, 371}
-	prompt := make([]int, 256)
-	for i := range prompt {
-		prompt[i] = basePrompt[i%len(basePrompt)]
-	}
+	prompt := []int{371, 151451, 149879, 151194, 149884, 128975, 220, 371}
 	var logits []float32
 	for pos, id := range prompt {
 		logits, err = m.Step(id)
@@ -661,7 +657,8 @@ func TestGGUFMTPAcceptance(t *testing.T) {
 	var draftDur time.Duration
 	var stepDur time.Duration
 	match0 := 0
-	rounds := 16
+	rounds := 24
+	var prevDraft []int
 	for r := 0; r < rounds; r++ {
 		t0 := time.Now()
 		logits, err = m.Step(anchor)
@@ -669,6 +666,9 @@ func TestGGUFMTPAcceptance(t *testing.T) {
 			t.Fatal(err)
 		}
 		stepDur += time.Since(t0)
+		if r > 0 && len(prevDraft) > 0 && prevDraft[0] == anchor {
+			match0++
+		}
 		if err := mtp.WriteContextKV(m.LastTargets, anchorPos); err != nil {
 			t.Fatal(err)
 		}
@@ -678,13 +678,10 @@ func TestGGUFMTPAcceptance(t *testing.T) {
 			t.Fatal(err)
 		}
 		draftDur += time.Since(t1)
-		nextTrue := argmaxF32(logits)
-		if len(draft) > 0 && draft[0] == nextTrue {
-			match0++
-		}
-		anchor = nextTrue
+		prevDraft = draft
+		anchor = argmaxF32(logits)
 		anchorPos++
 	}
-	t.Logf("GGUF MTP: match0=%d/%d avg_step=%.1fms avg_draft=%.1fms",
-		match0, rounds, float64(stepDur.Milliseconds())/float64(rounds), float64(draftDur.Milliseconds())/float64(rounds))
+	t.Logf("GGUF MTP (real text): match0=%d/%d avg_step=%.1fms avg_draft=%.1fms",
+		match0, rounds-1, float64(stepDur.Milliseconds())/float64(rounds), float64(draftDur.Milliseconds())/float64(rounds))
 }

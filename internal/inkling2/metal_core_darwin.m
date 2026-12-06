@@ -3213,7 +3213,7 @@ int metal_outer_attn_router(const GPUCoreConfig *cfg,
         [enc setBuffer:g_ws_buf offset:weights_off atIndex:3];
         [enc setBytes:&rtp length:sizeof(rtp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         [enc endEncoding];
         [cmd commit];
