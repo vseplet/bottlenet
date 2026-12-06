@@ -14,6 +14,7 @@ extern id<MTLBuffer> metal_get_ue8m0_lut(void);
 extern id<MTLComputePipelineState> metal_get_situ_pso(void);
 extern id<MTLComputePipelineState> metal_get_situ_ind_pso(void);
 extern id<MTLComputePipelineState> metal_get_mm32_pso(int ggml_type);
+extern id<MTLComputePipelineState> metal_get_mm64_pso(int ggml_type);
 extern id<MTLComputePipelineState> metal_get_moe_reduce_pso(void);
 extern id<MTLBuffer> metal_get_gguf_scratch_buf(size_t need);
 extern id<MTLComputePipelineState> metal_get_wsum_pso(void);
@@ -1741,6 +1742,8 @@ struct MoePrepParams {
     uint64_t w13_off;
     uint64_t act_off;
     uint64_t w2_off;
+    int rtile13;
+    int rtile2;
 };
 
 kernel void gpu_moe_prep_mm32(
@@ -1789,13 +1792,13 @@ kernel void gpu_moe_prep_mm32(
             tot_tok += c;
             tot_tile += (c + 31) >> 5;
         }
-        ind[0] = (uint)((2 * p.inter + 31) / 32);
+        ind[0] = (uint)((2 * p.inter + p.rtile13 - 1) / p.rtile13);
         ind[1] = (uint)tot_tile;
         ind[2] = 1;
         ind[3] = (uint)((tot_tok * p.inter + 127) / 128);
         ind[4] = 1;
         ind[5] = 1;
-        ind[6] = (uint)((p.hidden + 31) / 32);
+        ind[6] = (uint)((p.hidden + p.rtile2 - 1) / p.rtile2);
         ind[7] = (uint)tot_tile;
         ind[8] = 1;
         ind[9] = (uint)(tot_tok * p.inter);
@@ -4538,10 +4541,16 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
                 return 0;
             }
             PROF_SYNC(t_pre);
+            id<MTLComputePipelineState> p13_64 = metal_get_mm64_pso(L->w13_ggml_type);
+            id<MTLComputePipelineState> p2_64 = metal_get_mm64_pso(L->w2_ggml_type);
+            id<MTLComputePipelineState> p13 = p13_64 ? p13_64 : metal_get_mm32_pso(L->w13_ggml_type);
+            id<MTLComputePipelineState> p2 = p2_64 ? p2_64 : metal_get_mm32_pso(L->w2_ggml_type);
             struct {
                 int n_tok, k_act, n_exp, hidden, inter;
                 uint64_t scratch_addr, x_off, w13_off, act_off, w2_off;
-            } pp = {n_tok, k_act, n_exp, hidden, inter, scr_addr, x_off, w13_off, act_off, w2_off};
+                int rtile13, rtile2;
+            } pp = {n_tok, k_act, n_exp, hidden, inter, scr_addr, x_off, w13_off, act_off, w2_off,
+                    p13_64 ? 64 : 32, p2_64 ? 64 : 32};
             [enc setComputePipelineState:g_cp_moe_prep];
             [enc setBuffer:g_batch_buf offset:g_pipe_ids_off atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)L->expert_table_buf offset:0 atIndex:1];
@@ -4566,7 +4575,6 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
                                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             PROF_SYNC(t_prep);
 
-            id<MTLComputePipelineState> p13 = metal_get_mm32_pso(L->w13_ggml_type);
             [enc setComputePipelineState:p13];
             [enc setBuffer:scr offset:d13_off atIndex:0];
             if (L->w13_ggml_type == 40) [enc setBuffer:fp8_lut offset:0 atIndex:1];
@@ -4586,7 +4594,6 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
                                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             PROF_SYNC(t_situ);
 
-            id<MTLComputePipelineState> p2 = metal_get_mm32_pso(L->w2_ggml_type);
             [enc setComputePipelineState:p2];
             [enc setBuffer:scr offset:d2_off atIndex:0];
             if (L->w2_ggml_type == 40) [enc setBuffer:fp8_lut offset:0 atIndex:1];
@@ -4618,9 +4625,9 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
         [cmd commit];
         [cmd waitUntilCompleted];
         if (prof) {
-            printf("PROF_PIPE(%d layers, n=%d): pre=%.1fms prep=%.1fms p13=%.1fms situ=%.1fms p2=%.1fms red=%.1fms post=%.1fms\n",
-                   n_layers, n_tok, t_pre, t_prep, t_p13, t_situ, t_p2, t_red, t_post);
-            fflush(stdout);
+            fprintf(stderr, "PROF_PIPE(%d layers, n=%d): pre=%.1fms prep=%.1fms p13=%.1fms situ=%.1fms p2=%.1fms red=%.1fms post=%.1fms\n",
+                    n_layers, n_tok, t_pre, t_prep, t_p13, t_situ, t_p2, t_red, t_post);
+            fflush(stderr);
         }
         if (cmd.status != MTLCommandBufferStatusCompleted) {
             fprintf(stderr, "pipe_run_layers FAIL status=%ld err=%s\n", (long)cmd.status, cmd.error ? [[cmd.error localizedDescription] UTF8String] : "none");

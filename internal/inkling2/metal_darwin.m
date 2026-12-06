@@ -40,6 +40,7 @@ static id<MTLComputePipelineState> g_p_iq1_s_mm8 = nil;
 static id<MTLComputePipelineState> g_p_iq1_s_mm32 = nil;
 static id<MTLComputePipelineState> g_p_q2_0_mm32 = nil;
 static id<MTLComputePipelineState> g_p_ggml_mm32[64];
+static id<MTLComputePipelineState> g_p_ggml_mm64[64];
 static id<MTLComputePipelineState> g_p_moe_reduce = nil;
 static id<MTLComputePipelineState> g_p_q2_0_multi_id_1r = nil;
 static id<MTLComputePipelineState> g_p_q4_attn_batch = nil;
@@ -1558,6 +1559,7 @@ struct GPUExpertDesc {
             g_p_iq1_s_mm32 = make_pipeline(lib, @"iq1_s_mm32_id");
             g_p_q2_0_mm32 = make_pipeline(lib, @"q2_0_mm32_id");
             g_p_ggml_mm32[16] = make_pipeline(lib, @"iq2_xxs_mm32_id");
+            g_p_ggml_mm64[16] = make_pipeline(lib, @"iq2_xxs_mm64_id");
             g_p_ggml_mm32[17] = make_pipeline(lib, @"iq2_xs_mm32_id");
             g_p_ggml_mm32[19] = g_p_iq1_s_mm32;
             g_p_ggml_mm32[22] = make_pipeline(lib, @"iq2_s_mm32_id");
@@ -2876,6 +2878,10 @@ id<MTLComputePipelineState> metal_get_situ_ind_pso(void) { return g_p_situ_ind; 
 id<MTLComputePipelineState> metal_get_mm32_pso(int ggml_type) {
     if (ggml_type < 0 || ggml_type >= 64) return nil;
     return g_p_ggml_mm32[ggml_type];
+}
+id<MTLComputePipelineState> metal_get_mm64_pso(int ggml_type) {
+    if (ggml_type < 0 || ggml_type >= 64) return nil;
+    return g_p_ggml_mm64[ggml_type];
 }
 id<MTLComputePipelineState> metal_get_moe_reduce_pso(void) { return g_p_moe_reduce; }
 id<MTLBuffer> metal_get_gguf_scratch_buf(size_t need) {
