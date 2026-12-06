@@ -996,7 +996,7 @@ func (s *apiServer) handleChatCompletions(w http.ResponseWriter, r *http.Request
 	pickToken := func(lg []float32, extraRecent []int) int {
 		return sampleToken(lg, recentWindow(), extraRecent, repeatPenalty, presencePenalty, temp, topP, rng, &logitsBuf)
 	}
-	fmt.Fprintf(os.Stderr, "gen start  ctx %d/%d  max %d tok\n", s.m.Pos(), s.maxCtx, maxGen)
+	fmt.Fprintf(os.Stderr, "gen start  ctx %d/%d  max %d tok  temp=%.2f rp=%.2f\n", s.m.Pos(), s.maxCtx, maxGen, temp, repeatPenalty)
 
 	for genCount < maxGen {
 		if r.Context().Err() != nil {
