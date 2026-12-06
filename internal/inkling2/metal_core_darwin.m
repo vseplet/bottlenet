@@ -3283,11 +3283,14 @@ static int ensure_batch_buf(size_t need) {
     if (!dev) return 0;
     size_t cap = (size_t)64 << 20;
     while (cap < need) {
-        if (cap >= ((size_t)1024 << 20)) return 0;
+        if (cap >= ((size_t)2048 << 20)) return 0;
         cap *= 2;
     }
     id<MTLBuffer> buf = [dev newBufferWithLength:cap options:MTLResourceStorageModeShared];
     if (!buf) return 0;
+    if (g_batch_buf != nil && g_batch_cap > 0) {
+        memcpy([buf contents], [g_batch_buf contents], g_batch_cap);
+    }
     g_batch_buf = buf;
     g_batch_cap = cap;
     return 1;
@@ -3333,7 +3336,7 @@ static void pipe_init_layout(int hidden) {
 int metal_core_pipe_begin(const GPUCoreConfig *cfg, int n_tok, const float *curs, int n_blocks, const float *blocks) {
     if (!g_core_ready || !cfg || n_tok <= 0 || n_tok > 1024 || !curs || n_blocks < 0 || n_blocks > 16) return 0;
     pipe_init_layout(cfg->hidden);
-    if (!ensure_batch_buf(g_pipe_scratch_off + ((size_t)32 << 20))) return 0;
+    if (!ensure_batch_buf(g_pipe_scratch_off + ((size_t)256 << 20))) return 0;
     g_pipe_n_tok = n_tok;
     g_pipe_hidden = cfg->hidden;
     g_pipe_cur_idx = 0;

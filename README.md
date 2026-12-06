@@ -6,7 +6,7 @@ Inference engine for Inkling-2-Mini on Apple Silicon (Metal).
 
 1. Install prerequisites:
    - Xcode Command Line Tools (`xcode-select --install`)
-   - Go 1.22+ (`brew install go`)
+   - Go 1.22+ and ggml (`brew install go ggml`)
 
 2. Download the model, tokenizer, and config:
    ```bash
