@@ -647,26 +647,94 @@ kernel void gpu_loop_ctrl_f32_up(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    int o = (int)(tg_pos.x * 8 + sg_id);
+    int r0 = (int)tg_pos.x * 32;
     int t0 = (int)tg_pos.y * 32;
-    if (o >= p.dim || t0 >= p.n_tok) return;
+    if (r0 >= p.dim || t0 >= p.n_tok) return;
     int nt = p.n_tok - t0;
     if (nt > 32) nt = 32;
+    int npanels = (nt + 7) >> 3;
     int rank = p.rank;
     int dim = p.dim;
-    device const float *gw = gain + (size_t)o * (size_t)rank;
-    device const float *fw = forget + (size_t)o * (size_t)rank;
-    float g0 = ((int)lane < rank) ? gw[lane] : 0.0f;
-    float g1 = ((int)lane + 32 < rank) ? gw[lane + 32] : 0.0f;
-    float f0 = ((int)lane < rank) ? fw[lane] : 0.0f;
-    float f1 = ((int)lane + 32 < rank) ? fw[lane + 32] : 0.0f;
-    for (int bi = 0; bi < nt; bi++) {
-        device const float *gt = gate + (size_t)(t0 + bi) * (size_t)rank;
-        float x0 = ((int)lane < rank) ? gt[lane] : 0.0f;
-        float x1 = ((int)lane + 32 < rank) ? gt[lane + 32] : 0.0f;
-        float gv = simd_sum(fma(g0, x0, g1 * x1));
-        float fv = simd_sum(fma(f0, x0, f1 * x1));
-        if (lane == 0) {
+    int tid = (int)(sg_id * 32 + lane);
+
+    threadgroup half gwtile[32][64];
+    threadgroup half fwtile[32][64];
+    threadgroup half gttile[64][32];
+    threadgroup float csg[4][4][64];
+    threadgroup float csf[4][4][64];
+
+    int r_loc = tid >> 2;        // 0..31
+    int c0 = (tid & 3) * 16;     // 0, 16, 32, 48
+    bool r_ok = (r0 + r_loc) < dim;
+    device const float *gw = gain + (size_t)(r_ok ? (r0 + r_loc) : (dim - 1)) * (size_t)rank;
+    device const float *fw = forget + (size_t)(r_ok ? (r0 + r_loc) : (dim - 1)) * (size_t)rank;
+    for (int j = 0; j < 16; j += 4) {
+        float4 gv = (r_ok && c0 + j + 3 < rank) ? *(device const float4 *)(gw + c0 + j) : float4(0.0f);
+        float4 fv = (r_ok && c0 + j + 3 < rank) ? *(device const float4 *)(fw + c0 + j) : float4(0.0f);
+        if (r_ok && c0 + j + 3 >= rank) {
+            for (int q = 0; q < 4; q++) {
+                if (c0 + j + q < rank) {
+                    gv[q] = gw[c0 + j + q];
+                    fv[q] = fw[c0 + j + q];
+                }
+            }
+        }
+        *(threadgroup half4 *)&gwtile[r_loc][c0 + j] = half4(gv);
+        *(threadgroup half4 *)&fwtile[r_loc][c0 + j] = half4(fv);
+    }
+
+    int bi_loc = tid >> 2;
+    bool t_ok = bi_loc < nt;
+    device const float *gt = gate + (size_t)(t0 + (t_ok ? bi_loc : 0)) * (size_t)rank;
+    for (int j = 0; j < 16; j += 4) {
+        float4 xv = (t_ok && c0 + j + 3 < rank) ? *(device const float4 *)(gt + c0 + j) : float4(0.0f);
+        if (t_ok && c0 + j + 3 >= rank) {
+            for (int q = 0; q < 4; q++) {
+                if (c0 + j + q < rank) xv[q] = gt[c0 + j + q];
+            }
+        }
+        gttile[c0 + j + 0][bi_loc] = half(xv.x);
+        gttile[c0 + j + 1][bi_loc] = half(xv.y);
+        gttile[c0 + j + 2][bi_loc] = half(xv.z);
+        gttile[c0 + j + 3][bi_loc] = half(xv.w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 gacc[4], facc[4];
+    for (int panel = 0; panel < 4; panel++) {
+        gacc[panel] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        facc[panel] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+    for (int k0 = 0; k0 < rank; k0 += 8) {
+        simdgroup_half8x8 mg, mf;
+        simdgroup_load(mg, &gwtile[sg_id * 8][k0], 64, 0, false);
+        simdgroup_load(mf, &fwtile[sg_id * 8][k0], 64, 0, false);
+        for (int panel = 0; panel < 4; panel++) {
+            if (panel >= npanels) break;
+            simdgroup_half8x8 mx;
+            simdgroup_load(mx, &gttile[k0][panel * 8], 32, 0, false);
+            simdgroup_multiply_accumulate(gacc[panel], mg, mx, gacc[panel]);
+            simdgroup_multiply_accumulate(facc[panel], mf, mx, facc[panel]);
+        }
+    }
+    for (int panel = 0; panel < 4; panel++) {
+        if (panel < npanels) {
+            simdgroup_store(gacc[panel], csg[sg_id][panel], 8, 0, false);
+            simdgroup_store(facc[panel], csf[sg_id][panel], 8, 0, false);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int rl = (int)lane & 7;
+    int panel = (int)lane >> 3;
+    int o = r0 + (int)sg_id * 8 + rl;
+    if (o < dim && panel < npanels) {
+        int b0 = panel * 8;
+        int b1 = min(b0 + 8, nt);
+        for (int bi = b0; bi < b1; bi++) {
+            int off = rl * 8 + (bi - b0);
+            float gv = csg[sg_id][panel][off];
+            float fv = csf[sg_id][panel][off];
             size_t idx = (size_t)(t0 + bi) * (size_t)dim + (size_t)o;
             out[idx] = (1.0f - tanh(fv)) * cur[idx] + tanh(gv) * msg[idx];
         }
@@ -2355,8 +2423,8 @@ static void enc_loop_ctrl_f32_batch(id<MTLComputeCommandEncoder> enc,
         [enc setBuffer:msg_b offset:msg_off atIndex:4];
         [enc setBuffer:out_b offset:out_off atIndex:5];
         [enc setBytes:&tp length:sizeof(tp) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((dim + 7) / 8), (NSUInteger)((n_tok + 31) / 32), 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((dim + 31) / 32), (NSUInteger)((n_tok + 31) / 32), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
     struct { int dim; int rank; float eps; } lp = {dim, down->rows, eps};
