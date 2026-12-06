@@ -1561,11 +1561,16 @@ kernel void q2_0_mm32_id(
         if (npanels > 2) simdgroup_store(acc2, cs[sg_id][2], 8, 0, false); \
         if (npanels > 3) simdgroup_store(acc3, cs[sg_id][3], 8, 0, false); \
         simdgroup_barrier(mem_flags::mem_threadgroup); \
-        if (lane < 8 && row_base + (int)lane < d.rows) { \
-            int orow = row_base + (int)lane; \
-            float gs = d.gs; \
-            for (int bi = 0; bi < nb; bi++) { \
-                out_base[(size_t)bi * d.rows + orow] = cs[sg_id][bi >> 3][(int)lane * 8 + (bi & 7)] * gs; \
+        { \
+            int orow = row_base + (int)(lane & 7); \
+            int panel = (int)(lane >> 3); \
+            int b0 = panel * 8; \
+            if (orow < d.rows && b0 < nb) { \
+                int b1 = min(b0 + 8, nb); \
+                float gs = d.gs; \
+                for (int bi = b0; bi < b1; bi++) { \
+                    out_base[(size_t)bi * d.rows + orow] = cs[sg_id][panel][(int)(lane & 7) * 8 + (bi - b0)] * gs; \
+                } \
             } \
         } \
     } \
@@ -1678,10 +1683,16 @@ kernel void iq2_xxs_mm32_id(
         if (npanels > 2) simdgroup_store(a02, cs[sg_id][2], 8, 0, false); \
         if (npanels > 3) simdgroup_store(a03, cs[sg_id][3], 8, 0, false); \
         simdgroup_barrier(mem_flags::mem_threadgroup); \
-        if (lane < 8 && row_base + (int)lane < d.rows) { \
-            int orow = row_base + (int)lane; \
-            for (int bi = 0; bi < nb; bi++) { \
-                out_base[(size_t)bi * d.rows + orow] = cs[sg_id][bi >> 3][(int)lane * 8 + (bi & 7)] * d.gs; \
+        { \
+            int orow = row_base + (int)(lane & 7); \
+            int panel = (int)(lane >> 3); \
+            int b0 = panel * 8; \
+            if (orow < d.rows && b0 < nb) { \
+                int b1 = min(b0 + 8, nb); \
+                float gs = d.gs; \
+                for (int bi = b0; bi < b1; bi++) { \
+                    out_base[(size_t)bi * d.rows + orow] = cs[sg_id][panel][(int)(lane & 7) * 8 + (bi - b0)] * gs; \
+                } \
             } \
         } \
         simdgroup_barrier(mem_flags::mem_threadgroup); \
@@ -1691,10 +1702,16 @@ kernel void iq2_xxs_mm32_id(
             if (npanels > 2) simdgroup_store(a12, cs[sg_id][2], 8, 0, false); \
             if (npanels > 3) simdgroup_store(a13, cs[sg_id][3], 8, 0, false); \
             simdgroup_barrier(mem_flags::mem_threadgroup); \
-            if (lane < 8 && row_base + 8 + (int)lane < d.rows) { \
-                int orow = row_base + 8 + (int)lane; \
-                for (int bi = 0; bi < nb; bi++) { \
-                    out_base[(size_t)bi * d.rows + orow] = cs[sg_id][bi >> 3][(int)lane * 8 + (bi & 7)] * d.gs; \
+            { \
+                int orow = row_base + 8 + (int)(lane & 7); \
+                int panel = (int)(lane >> 3); \
+                int b0 = panel * 8; \
+                if (orow < d.rows && b0 < nb) { \
+                    int b1 = min(b0 + 8, nb); \
+                    float gs = d.gs; \
+                    for (int bi = b0; bi < b1; bi++) { \
+                        out_base[(size_t)bi * d.rows + orow] = cs[sg_id][panel][(int)(lane & 7) * 8 + (bi - b0)] * gs; \
+                    } \
                 } \
             } \
         } \
@@ -2079,33 +2096,7 @@ kernel void iq2_xxs_mm64_id(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (row_base < d.rows) {
-        simdgroup_store(a00, cs[sg_id][0], 8, 0, false);
-        if (npanels > 1) simdgroup_store(a01, cs[sg_id][1], 8, 0, false);
-        if (npanels > 2) simdgroup_store(a02, cs[sg_id][2], 8, 0, false);
-        if (npanels > 3) simdgroup_store(a03, cs[sg_id][3], 8, 0, false);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane < 8 && row_base + (int)lane < d.rows) {
-            int orow = row_base + (int)lane;
-            for (int bi = 0; bi < nb; bi++) {
-                out_base[(size_t)bi * d.rows + orow] = cs[sg_id][bi >> 3][(int)lane * 8 + (bi & 7)] * d.gs;
-            }
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (row_base + 8 < d.rows) {
-            simdgroup_store(a10, cs[sg_id][0], 8, 0, false);
-            if (npanels > 1) simdgroup_store(a11, cs[sg_id][1], 8, 0, false);
-            if (npanels > 2) simdgroup_store(a12, cs[sg_id][2], 8, 0, false);
-            if (npanels > 3) simdgroup_store(a13, cs[sg_id][3], 8, 0, false);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane < 8 && row_base + 8 + (int)lane < d.rows) {
-                int orow = row_base + 8 + (int)lane;
-                for (int bi = 0; bi < nb; bi++) {
-                    out_base[(size_t)bi * d.rows + orow] = cs[sg_id][bi >> 3][(int)lane * 8 + (bi & 7)] * d.gs;
-                }
-            }
-        }
-    }
+    MM64_STORE_OUT();
 }
 
 kernel void iq2_xs_mm32_id(
