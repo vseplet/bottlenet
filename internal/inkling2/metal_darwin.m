@@ -508,8 +508,8 @@ kernel void q8_0_gemm_mm(
         char4 a = valid ? *(device const char4 *)(w) : char4(0);
         char4 c = valid ? *(device const char4 *)(w + 4) : char4(0);
         threadgroup half *dstw = &wtile[sg_id * 8 + row_local][sub * 8];
-        dstw[0] = half(a.x) * sh; dstw[1] = half(a.y) * sh; dstw[2] = half(a.z) * sh; dstw[3] = half(a.w) * sh;
-        dstw[4] = half(c.x) * sh; dstw[5] = half(c.y) * sh; dstw[6] = half(c.z) * sh; dstw[7] = half(c.w) * sh;
+        *(threadgroup half4 *)(dstw) = half4(a) * sh;
+        *(threadgroup half4 *)(dstw + 4) = half4(c) * sh;
 
         int xk = x_sub * 8;
         float4 xv0 = x_valid ? *(device const float4 *)(x_tok + k0 + xk) : float4(0.0f);
@@ -542,12 +542,13 @@ kernel void q8_0_gemm_mm(
             simdgroup_store(acc[panel], cs[sg_id][panel], 8, 0, false);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane < 8) {
-            int orow = row_base + (int)lane;
-            if (orow < p.rows) {
-                for (int bi = 0; bi < nleft; bi++) {
-                    out_base[(size_t)(base + bi) * (size_t)p.rows + orow] = cs[sg_id][bi >> 3][(int)lane * 8 + (bi & 7)];
-                }
+        int orow = row_base + (int)(lane & 7);
+        int panel = (int)(lane >> 3);
+        int b0 = panel * 8;
+        if (orow < p.rows && b0 < nleft) {
+            int b1 = min(b0 + 8, nleft);
+            for (int bi = b0; bi < b1; bi++) {
+                out_base[(size_t)(base + bi) * (size_t)p.rows + orow] = cs[sg_id][panel][(int)(lane & 7) * 8 + (bi - b0)];
             }
         }
     }
