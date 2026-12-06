@@ -56,6 +56,20 @@ func TestPlanPrefill(t *testing.T) {
 	if shouldPinAnchor(anchor, []int{9}) {
 		t.Fatal("short side request should keep the anchor")
 	}
+	bigAnchor := make([]int, 35000)
+	newSession := make([]int, 10000)
+	for i := range bigAnchor {
+		bigAnchor[i] = 1
+	}
+	for i := range newSession {
+		newSession[i] = 2
+	}
+	if plan, _ := planPrefill(bigAnchor, bigAnchor, newSession); plan != planResetNew {
+		t.Fatalf("new >=2048 session after larger anchor: got %s, want reset", plan)
+	}
+	if !shouldPinAnchor(bigAnchor, newSession) {
+		t.Fatal("new >=2048 session should pin anchor")
+	}
 }
 
 func TestToolNameHoldAndRelease(t *testing.T) {

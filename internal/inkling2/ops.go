@@ -142,13 +142,21 @@ func (c *ConvState) Reset() {
 }
 
 func NewConvState(kernelSize, channels int) *ConvState {
-	sb := allocSharedBuf((kernelSize - 1) * channels * 4)
+	nHist := kernelSize - 1
+	sb := allocSharedBuf((nHist + 8) * channels * 4)
 	flat := sb.Float32Slice()
-	buf := make([][]float32, kernelSize-1)
+	buf := make([][]float32, nHist)
 	for i := range buf {
 		buf[i] = flat[i*channels : (i+1)*channels]
 	}
-	return &ConvState{histBuf: sb, buf: buf, out: make([]float32, channels), ch: channels, kSize: kernelSize}
+	return &ConvState{
+		histBuf: sb,
+		buf:     buf,
+		out:     make([]float32, channels),
+		recBuf:  flat[nHist*channels : (nHist+8)*channels],
+		ch:      channels,
+		kSize:   kernelSize,
+	}
 }
 
 func (s *ConvState) RecordInput(b int, cur []float32) {

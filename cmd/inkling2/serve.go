@@ -30,9 +30,21 @@ const (
 	tokInvokeToolText   = 200057
 )
 
+type chatModel interface {
+	Pos() int
+	Reset()
+	PrefillContext(ctx context.Context, tokens []int, onChunk func(done, total int) error) ([]float32, error)
+	Step(token int) ([]float32, error)
+	VerifyBatchGPU(tokens []int) ([][]float32, error)
+	Snapshot(maxBatch int) inkling2.ModelSnapshot
+	Rollback(snap inkling2.ModelSnapshot, acceptLen int)
+	CaptureKV() *inkling2.KVCheckpoint
+	RestoreKV(cp *inkling2.KVCheckpoint)
+}
+
 type apiServer struct {
 	mu           sync.Mutex
-	m            *inkling2.Model
+	m            chatModel
 	tok          *tokenizer.TextTokenizer
 	eos          int
 	defaultThink string
@@ -412,6 +424,8 @@ func hasTokenPrefix(s, prefix []int) bool {
 	return true
 }
 
+const minAnchorSessionLen = 2048
+
 // planPrefill chooses how to reuse KV. cut is the number of prompt tokens
 // already represented by the state that plan selects.
 func planPrefill(cached, anchor, prompt []int) (prefillPlan, int) {
@@ -423,7 +437,7 @@ func planPrefill(cached, anchor, prompt []int) (prefillPlan, int) {
 	if anchorOK {
 		return planRewind, len(anchor)
 	}
-	if len(anchor) > 0 && len(prompt) < len(anchor) {
+	if len(anchor) > 0 && len(prompt) < len(anchor) && len(prompt) < minAnchorSessionLen {
 		return planResetKeep, 0
 	}
 	return planResetNew, 0
@@ -436,7 +450,7 @@ func shouldPinAnchor(anchor, prompt []int) bool {
 	if hasTokenPrefix(prompt, anchor) {
 		return true
 	}
-	return len(prompt) >= len(anchor)
+	return len(prompt) >= len(anchor) || len(prompt) >= minAnchorSessionLen
 }
 
 func (s *apiServer) pinAnchor(prompt []int, logits []float32) {
@@ -943,9 +957,10 @@ func (s *apiServer) handleChatCompletions(w http.ResponseWriter, r *http.Request
 	emitDelta := func(delta map[string]any) { emitSSE(delta, nil) }
 	genStart := time.Now()
 	var genLogged time.Time
+	var specSteps, specDrafted, specAccepted int
 	fmt.Fprintf(os.Stderr, "gen start  ctx %d/%d  max %d tok\n", s.m.Pos(), s.maxCtx, maxGen)
 
-	for i := 0; i < maxGen; i++ {
+	for genCount < maxGen {
 		if r.Context().Err() != nil {
 			break
 		}
@@ -954,9 +969,9 @@ func (s *apiServer) handleChatCompletions(w http.ResponseWriter, r *http.Request
 			break
 		}
 		next := argmax(logits)
-		genCount++
 
 		if next == s.eos || next == tokModelEndSampling {
+			genCount++
 			// Consume closing <|content_model_end_sampling|> into KV cache.
 			if nextLogits, stepErr := s.m.Step(tokModelEndSampling); stepErr == nil {
 				s.cachedTokens = append(s.cachedTokens, tokModelEndSampling)
@@ -966,6 +981,58 @@ func (s *apiServer) handleChatCompletions(w http.ResponseWriter, r *http.Request
 			break
 		}
 
+		draft := promptLookupDraft(s.cachedTokens, next, 4, 3, 4, s.eos, tokModelEndSampling)
+		if len(draft) >= 2 {
+			rem := maxGen - genCount - 1
+			if s.maxCtx > 0 && s.maxCtx-s.m.Pos()-1 < rem {
+				rem = s.maxCtx - s.m.Pos() - 1
+			}
+			if rem < len(draft) {
+				if rem < 2 {
+					draft = nil
+				} else {
+					draft = draft[:rem]
+				}
+			}
+		}
+
+		if len(draft) >= 2 {
+			verifyToks := make([]int, 1+len(draft))
+			verifyToks[0] = next
+			copy(verifyToks[1:], draft)
+			snap := s.m.Snapshot(len(verifyToks))
+			logitsAll, verifyErr := s.m.VerifyBatchGPU(verifyToks)
+			if verifyErr != nil {
+				break
+			}
+			genCount++
+			s.cachedTokens = append(s.cachedTokens, next)
+			g.push(next, emitDelta)
+			acceptLen := 1
+			nextLogits := logitsAll[0]
+			for j := 0; j < len(draft); j++ {
+				if argmax(logitsAll[j]) != draft[j] {
+					break
+				}
+				acceptLen++
+				genCount++
+				s.cachedTokens = append(s.cachedTokens, draft[j])
+				g.push(draft[j], emitDelta)
+				nextLogits = logitsAll[j+1]
+			}
+			if acceptLen < len(verifyToks) {
+				s.m.Rollback(snap, acceptLen)
+			}
+			specSteps++
+			specDrafted += len(draft)
+			specAccepted += acceptLen - 1
+			s.lastLogits = nextLogits
+			logits = nextLogits
+			logGen(genCount, s.m.Pos(), s.maxCtx, genStart, &genLogged)
+			continue
+		}
+
+		genCount++
 		nextLogits, stepErr := s.m.Step(next)
 		if stepErr != nil {
 			break
@@ -975,6 +1042,10 @@ func (s *apiServer) handleChatCompletions(w http.ResponseWriter, r *http.Request
 		logits = nextLogits
 		logGen(genCount, s.m.Pos(), s.maxCtx, genStart, &genLogged)
 		g.push(next, emitDelta)
+	}
+	if specSteps > 0 {
+		fmt.Fprintf(os.Stderr, "gen spec   steps %d  accepted %d/%d (%.0f%%)\n",
+			specSteps, specAccepted, specDrafted, 100*float64(specAccepted)/float64(specDrafted))
 	}
 	g.finish(emitDelta)
 	finishReason = resolveFinishReason(finishReason, len(g.calls))

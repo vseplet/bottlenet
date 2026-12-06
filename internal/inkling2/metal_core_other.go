@@ -37,6 +37,10 @@ func (m *Model) gpuPipeEnd(B int) ([][]float32, [][]float32, error) {
 	return nil, nil, fmt.Errorf("gpu pipe unavailable")
 }
 
+func (m *Model) gpuPipeEndAll(B int) ([][]float32, [][][]float32, error) {
+	return nil, nil, fmt.Errorf("gpu pipe unavailable")
+}
+
 func (m *Model) runGPUPipeLayer(isOuter bool, pass, phys, slot int, B int, startPos int, taus []float32) error {
 	return fmt.Errorf("gpu pipe unavailable")
 }

@@ -713,7 +713,7 @@ func (m *Model) gpuPipeBegin(curs [][]float32, blockss [][][]float32) error {
 		return fmt.Errorf("gpu pipe: not initialized")
 	}
 	B := len(curs)
-	if B <= 0 || B > 256 {
+	if B <= 0 || B > 512 {
 		return fmt.Errorf("gpu pipe: invalid batch %d", B)
 	}
 	hidden := m.c.Text.HiddenSize
@@ -755,25 +755,35 @@ func (m *Model) gpuPipeNextPass(pushBank bool) {
 }
 
 func (m *Model) gpuPipeEnd(B int) ([][]float32, [][]float32, error) {
+	curs, allBlocks, err := m.gpuPipeEndAll(B)
+	if err != nil {
+		return nil, nil, err
+	}
+	return curs, allBlocks[B-1], nil
+}
+
+func (m *Model) gpuPipeEndAll(B int) ([][]float32, [][][]float32, error) {
 	hidden := m.c.Text.HiddenSize
 	flatCur := make([]float32, B*hidden)
 	flatBlocks := make([]float32, B*16*hidden)
 	var outN C.int
 	C.metal_core_pipe_end((*C.float)(unsafe.Pointer(&flatCur[0])), &outN, (*C.float)(unsafe.Pointer(&flatBlocks[0])))
 	curs := make([][]float32, B)
+	nBlk := int(outN)
+	allBlocks := make([][][]float32, B)
 	for b := 0; b < B; b++ {
 		row := make([]float32, hidden)
 		copy(row, flatCur[b*hidden:(b+1)*hidden])
 		curs[b] = row
+		blks := make([][]float32, nBlk)
+		for i := 0; i < nBlk; i++ {
+			brow := make([]float32, hidden)
+			copy(brow, flatBlocks[(b*16+i)*hidden:(b*16+i+1)*hidden])
+			blks[i] = brow
+		}
+		allBlocks[b] = blks
 	}
-	nBlk := int(outN)
-	lastBlocks := make([][]float32, nBlk)
-	for i := 0; i < nBlk; i++ {
-		row := make([]float32, hidden)
-		copy(row, flatBlocks[((B-1)*16+i)*hidden:((B-1)*16+i+1)*hidden])
-		lastBlocks[i] = row
-	}
-	return curs, lastBlocks, nil
+	return curs, allBlocks, nil
 }
 
 func (m *Model) runGPUPipeLayer(isOuter bool, pass, phys, slot int, B int, startPos int, taus []float32) error {

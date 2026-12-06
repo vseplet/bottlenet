@@ -685,3 +685,86 @@ func TestGGUFMTPAcceptance(t *testing.T) {
 	t.Logf("GGUF MTP (real text): match0=%d/%d avg_step=%.1fms avg_draft=%.1fms",
 		match0, rounds-1, float64(stepDur.Milliseconds())/float64(rounds), float64(draftDur.Milliseconds())/float64(rounds))
 }
+
+func TestVerifyBatchGPUSpeed(t *testing.T) {
+	if os.Getenv("INKLING_TEST_MTP") != "1" {
+		t.Skip("set INKLING_TEST_MTP=1")
+	}
+	ggufPath := "../../models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ2_XXS.gguf"
+	gs, err := OpenGGUF(ggufPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gs.Close()
+	m, err := OpenModel(gs, gs.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfigureMemory(12 << 30); err != nil {
+		t.Fatal(err)
+	}
+	prompt := []int{371, 151451, 149879, 151194, 149884, 128975, 220, 371}
+	if _, err := m.Prefill(prompt); err != nil {
+		t.Fatal(err)
+	}
+	// Warm Step
+	l0, err := m.Step(371)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tStep := time.Now()
+	l1, err := m.Step(argmaxF32(l0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepMs := time.Since(tStep).Seconds() * 1000.0
+
+	// Compare VerifyBatchGPU on 5 tokens from snapshot
+	toks := []int{argmaxF32(l1), 371, 151451, 149879, 151194}
+	snap := m.Snapshot(len(toks))
+	tBatch := time.Now()
+	logitsAll, err := m.VerifyBatchGPU(toks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchMs := time.Since(tBatch).Seconds() * 1000.0
+	m.Rollback(snap, 1)
+	lCheck, err := m.Step(toks[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if argmaxF32(logitsAll[1]) != argmaxF32(lCheck) {
+		t.Fatalf("VerifyBatchGPU[1] argmax %d != Step %d", argmaxF32(logitsAll[1]), argmaxF32(lCheck))
+	}
+	t.Logf("Step(1)=%.1fms  VerifyBatchGPU(5)=%.1fms  (break-even=%.2f tok)",
+		stepMs, batchMs, batchMs/stepMs)
+}
+
+func TestPrefillProfile(t *testing.T) {
+	if os.Getenv("INKLING_TEST_MTP") == "" {
+		t.Skip("set INKLING_TEST_MTP=1 to run")
+	}
+	ggufPath := "../../models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ2_XXS.gguf"
+	gs, err := OpenGGUF(ggufPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gs.Close()
+	m, err := OpenModel(gs, gs.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfigureMemory(12 << 30); err != nil {
+		t.Fatal(err)
+	}
+	prompt := make([]int, 512)
+	for i := range prompt {
+		prompt[i] = 100 + (i * 137 % 50000)
+	}
+	t0 := time.Now()
+	if _, err := m.Prefill(prompt); err != nil {
+		t.Fatal(err)
+	}
+	dt := time.Since(t0).Seconds()
+	t.Logf("Prefill(512 diverse): %.2fs (%.1f tok/s) Prof=%+v", dt, 512.0/dt, m.Prof)
+}

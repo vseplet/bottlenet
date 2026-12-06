@@ -1889,7 +1889,7 @@ int metal_run_moe_nvfp4(const MetalNVFP4Expert *experts, int n_exp,
                         const int *tok_pos, const float *tok_wt, int k) {
     (void)tok_pos; (void)tok_wt; (void)k;
     if (!g_dev || !g_p_nvfp4_qmv || !g_p_situ) return 0;
-    if (!experts || n_exp <= 0 || n_exp > 128 || n_tok <= 0 || n_tok > 256) return 0;
+    if (!experts || n_exp <= 0 || n_exp > 128 || n_tok <= 0 || n_tok > 512) return 0;
     if (hidden <= 0 || inter <= 0 || hidden > 4096 || inter > 4096) return 0;
     if ((hidden & 127) || (inter & 127)) return 0;
     typedef struct { int exp, bi0, nb; } Tile;
@@ -2575,7 +2575,7 @@ int metal_run_moe_gguf_pipe(const MetalGGUFExpert *experts, int n_exp,
                             int n_tok, int hidden, int inter, float gate_beta, float up_beta,
                             const int *tok_pos, const float *tok_wt, int k,
                             void (*post_fn)(void *enc, void *ctx), void *post_ctx) {
-    if (!g_dev || !pipe_buf || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 256) return 0;
+    if (!g_dev || !pipe_buf || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 512) return 0;
     if (hidden <= 0 || inter <= 0 || hidden > 4096 || inter > 4096) return 0;
     if (!tok_pos || !tok_wt || k <= 0 || k > 16) return 0;
     id<MTLBuffer> pb = (__bridge id<MTLBuffer>)pipe_buf;
@@ -2588,7 +2588,7 @@ int metal_run_moe_gguf(const MetalGGUFExpert *experts, int n_exp,
                        const float **xs, float **outs, int n_tok,
                        int hidden, int inter, float gate_beta, float up_beta,
                        const int *tok_pos, const float *tok_wt, int k) {
-    if (!g_dev || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 256) return 0;
+    if (!g_dev || n_exp <= 0 || n_exp > 256 || n_tok <= 0 || n_tok > 512) return 0;
     if (hidden <= 0 || inter <= 0 || hidden > 4096 || inter > 4096) return 0;
     if (!tok_pos || !tok_wt || k <= 0 || k > 16) return 0;
     if (metal_run_moe_gguf_id_ex(experts, n_exp, xs, outs, nil, 0, 0,
@@ -2774,7 +2774,7 @@ int metal_run_attn_batch(const float **qs, const float **rs, const float **sinks
                          int n_q, int heads, int kv_heads, int head_dim,
                          int is_swa, int window, int base_pos, float inv_sqrt_d) {
     if (!g_dev || !g_p_q4_attn_batch || !g_p_bf16_attn_batch) return 0;
-    if (n_q <= 0 || n_q > 256 || heads <= 0 || kv_heads <= 0 || head_dim != 128) return 0;
+    if (n_q <= 0 || n_q > 512 || heads <= 0 || kv_heads <= 0 || head_dim != 128) return 0;
     if (heads % kv_heads != 0 || d_rel < 0 || d_rel > 32) return 0;
     if (!k_buf || !v_buf) return 0;
     if (rel_limit < 0) return 0;

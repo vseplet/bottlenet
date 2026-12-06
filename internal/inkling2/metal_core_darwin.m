@@ -829,6 +829,9 @@ kernel void gpu_sconv_batch(
     for (int i = 0; i < K - 1; i++) h[i] = hist[(size_t)i * ch + c];
     for (int t = 0; t < p.nb; t++) {
         float cv = cur_base[(size_t)t * p.in_stride + c];
+        if (p.nb <= 8) {
+            hist[(size_t)(K - 1 + t) * ch + c] = cv;
+        }
         float acc = 0.0f;
         if (p.static_tap_major) {
             acc = cv * staticW[c];
@@ -1766,9 +1769,9 @@ kernel void gpu_moe_prep_mm32(
             int eid = ids[t * p.k_act + j];
             if (eid >= 0 && eid < p.n_exp) {
                 int pos = atomic_fetch_add_explicit(&cnt[eid], 1, memory_order_relaxed);
-                if (pos < 256) {
-                    exp_tok[eid * 256 + pos] = t;
-                    exp_j[eid * 256 + pos] = j;
+                if (pos < 512) {
+                    exp_tok[eid * 512 + pos] = t;
+                    exp_j[eid * 512 + pos] = j;
                 }
             }
         }
@@ -1780,7 +1783,7 @@ kernel void gpu_moe_prep_mm32(
         int tot_tile = 0;
         for (int e = 0; e < p.n_exp; e++) {
             int c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
-            if (c > 256) c = 256;
+            if (c > 512) c = 512;
             off_tok[e] = tot_tok;
             off_tile[e] = tot_tile;
             tot_tok += c;
@@ -1804,7 +1807,7 @@ kernel void gpu_moe_prep_mm32(
 
     for (int e = (int)tid; e < p.n_exp; e += 256) {
         int c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
-        if (c > 256) c = 256;
+        if (c > 512) c = 512;
         if (c <= 0) continue;
         int t0 = off_tok[e];
         int tile0 = off_tile[e];
@@ -1837,8 +1840,8 @@ kernel void gpu_moe_prep_mm32(
             d2[idx].pad0 = 0;
         }
         for (int pos = 0; pos < c; pos++) {
-            int tok = exp_tok[e * 256 + pos];
-            int j = exp_j[e * 256 + pos];
+            int tok = exp_tok[e * 512 + pos];
+            int j = exp_j[e * 512 + pos];
             int s = t0 + pos;
             tile_tok[s] = tok;
             slot_out[tok * p.k_act + j] = s;
@@ -3235,7 +3238,7 @@ static int ensure_batch_buf(size_t need) {
     if (!dev) return 0;
     size_t cap = (size_t)64 << 20;
     while (cap < need) {
-        if (cap >= ((size_t)256 << 20)) return 0;
+        if (cap >= ((size_t)512 << 20)) return 0;
         cap *= 2;
     }
     id<MTLBuffer> buf = [dev newBufferWithLength:cap options:MTLResourceStorageModeShared];
@@ -3264,10 +3267,10 @@ static size_t g_pipe_scratch_off = 0;
 
 static void pipe_init_layout(int hidden) {
     size_t hidden_b = (size_t)hidden * sizeof(float);
-    size_t cur_max = (size_t)256 * hidden_b;
-    size_t blk_max = (size_t)256 * 16 * hidden_b;
-    size_t id_max = (size_t)256 * 16 * sizeof(int);
-    size_t wt_max = (size_t)256 * 16 * sizeof(float);
+    size_t cur_max = (size_t)512 * hidden_b;
+    size_t blk_max = (size_t)512 * 16 * hidden_b;
+    size_t id_max = (size_t)512 * 16 * sizeof(int);
+    size_t wt_max = (size_t)512 * 16 * sizeof(float);
     size_t off = 0;
     g_pipe_cur_off[0] = off; off = align256c(off + cur_max);
     g_pipe_cur_off[1] = off; off = align256c(off + cur_max);
@@ -3283,7 +3286,7 @@ static void pipe_init_layout(int hidden) {
 }
 
 int metal_core_pipe_begin(const GPUCoreConfig *cfg, int n_tok, const float *curs, int n_blocks, const float *blocks) {
-    if (!g_core_ready || !cfg || n_tok <= 0 || n_tok > 256 || !curs || n_blocks < 0 || n_blocks > 16) return 0;
+    if (!g_core_ready || !cfg || n_tok <= 0 || n_tok > 512 || !curs || n_blocks < 0 || n_blocks > 16) return 0;
     pipe_init_layout(cfg->hidden);
     if (!ensure_batch_buf(g_pipe_scratch_off + ((size_t)32 << 20))) return 0;
     g_pipe_n_tok = n_tok;
@@ -3392,7 +3395,7 @@ void metal_core_encode_post_moe_ext(void *enc_ptr, const GPUCoreConfig *cfg, voi
 
 int metal_core_pipe_post_moe(const GPUCoreConfig *cfg, void *mlp_conv_w, void *mlp_conv_hist, int n_tok) {
     g_batch_fail = 0;
-    if (!g_core_ready || !g_batch_buf || !cfg || !mlp_conv_w || !mlp_conv_hist || n_tok <= 0 || n_tok > 256) {
+    if (!g_core_ready || !g_batch_buf || !cfg || !mlp_conv_w || !mlp_conv_hist || n_tok <= 0 || n_tok > 512) {
         g_batch_fail = 8;
         return 0;
     }
@@ -3438,7 +3441,7 @@ int metal_core_pipe_run_moe_post(const GPUCoreConfig *cfg,
                                  int n_tok,
                                  const int *tok_pos,
                                  const float *tok_wt) {
-    if (!g_core_ready || !g_batch_buf || !cfg || !mlp_conv_w || !mlp_conv_hist || n_tok <= 0 || n_tok > 256) return 0;
+    if (!g_core_ready || !g_batch_buf || !cfg || !mlp_conv_w || !mlp_conv_hist || n_tok <= 0 || n_tok > 512) return 0;
     PipePostCtx ctx = {
         cfg, mlp_conv_w, mlp_conv_hist, n_tok,
         g_pipe_cur_off[g_pipe_cur_idx], g_pipe_cur_off[1 - g_pipe_cur_idx]
@@ -3475,7 +3478,7 @@ static int metal_core_pre_moe_ex(const GPUCoreConfig *cfg,
                                  int *ids,
                                  float *weights) {
     g_batch_fail = 0;
-    if (!g_core_ready || !g_ws_buf || !cfg || !layer || !slot || n_tok <= 0 || n_tok > 256 ||
+    if (!g_core_ready || !g_ws_buf || !cfg || !layer || !slot || n_tok <= 0 || n_tok > 512 ||
         !taus || (!ext_enc && (!ids || !weights)) || (!pipe_mode && (!curs || !blocks || !n_blocks || !normed))) {
         g_batch_fail = 1;
         return 0;
@@ -4422,7 +4425,7 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
                                const float *taus,
                                int has_msg) {
     if (!g_core_ready || !g_batch_buf || !g_cp_moe_prep || !g_cp_moe_gather || !cfg || !layers || !slots ||
-        n_layers <= 0 || n_tok <= 0 || n_tok > 256 || !taus) return 0;
+        n_layers <= 0 || n_tok <= 0 || n_tok > 512 || !taus) return 0;
     id<MTLComputePipelineState> p_situ_ind = metal_get_situ_ind_pso();
     id<MTLComputePipelineState> p_reduce = metal_get_moe_reduce_pso();
     id<MTLBuffer> fp8_lut = metal_get_fp8_lut();
@@ -4443,8 +4446,8 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
     size_t d2_off = align256c(d13_off + (size_t)max_tiles * 48);
     size_t ind_off = align256c(d2_off + (size_t)max_tiles * 48);
     size_t exp_tok_off = align256c(ind_off + 64);
-    size_t exp_j_off = align256c(exp_tok_off + (size_t)n_exp * 256 * sizeof(int));
-    size_t tile_tok_off = align256c(exp_j_off + (size_t)n_exp * 256 * sizeof(int));
+    size_t exp_j_off = align256c(exp_tok_off + (size_t)n_exp * 512 * sizeof(int));
+    size_t tile_tok_off = align256c(exp_j_off + (size_t)n_exp * 512 * sizeof(int));
     size_t slot_off = align256c(tile_tok_off + (size_t)sum_nb_max * sizeof(int));
     size_t x_off = align256c(slot_off + (size_t)sum_nb_max * sizeof(int));
     size_t w13_off = align256c(x_off + (size_t)sum_nb_max * (size_t)hidden * sizeof(float));
@@ -4456,6 +4459,8 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
     if (!scr) return 0;
     uint64_t scr_addr = [scr gpuAddress];
 
+    int prof = getenv("INKLING_PROF_PIPE") != NULL;
+    double t_pre = 0, t_prep = 0, t_p13 = 0, t_situ = 0, t_p2 = 0, t_red = 0, t_post = 0;
     @autoreleasepool {
         id<MTLCommandBuffer> cmd = [metal_get_queue() commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
@@ -4464,14 +4469,26 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
                 [enc useResource:(__bridge id<MTLResource>)expert_res_handles[r] usage:MTLResourceUsageRead];
             }
         }
+        #define PROF_SYNC(acc) do { \
+            if (prof) { \
+                [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted]; \
+                double now = CFAbsoluteTimeGetCurrent(); acc += (now - t0) * 1000.0; t0 = now; \
+                cmd = [metal_get_queue() commandBuffer]; enc = [cmd computeCommandEncoder]; \
+                if (n_expert_res > 0 && expert_res_handles) { \
+                    for (int r = 0; r < n_expert_res; r++) [enc useResource:(__bridge id<MTLResource>)expert_res_handles[r] usage:MTLResourceUsageRead]; \
+                } \
+            } \
+        } while (0)
         for (int i = 0; i < n_layers; i++) {
             const GPUCoreLayer *L = &layers[i];
             const GPUCoreSlot *S = &slots[i];
+            double t0 = prof ? CFAbsoluteTimeGetCurrent() : 0;
             if (!metal_core_pre_moe_ex(cfg, L, S, NULL, 0, n_tok, pos0, taus, 1, has_msg, enc,
                                          NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL)) {
                 [enc endEncoding];
                 return 0;
             }
+            PROF_SYNC(t_pre);
             struct {
                 int n_tok, k_act, n_exp, hidden, inter;
                 uint64_t scratch_addr, x_off, w13_off, act_off, w2_off;
@@ -4498,6 +4515,7 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
             [enc dispatchThreadgroupsWithIndirectBuffer:scr
                                    indirectBufferOffset:ind_off + 10 * sizeof(uint32_t)
                                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            PROF_SYNC(t_prep);
 
             id<MTLComputePipelineState> p13 = metal_get_mm32_pso(L->w13_ggml_type);
             [enc setComputePipelineState:p13];
@@ -4506,6 +4524,7 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
             [enc dispatchThreadgroupsWithIndirectBuffer:scr
                                    indirectBufferOffset:ind_off
                                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            PROF_SYNC(t_p13);
 
             struct { int total; float gb; float ub; } sp = {0, cfg->gate_beta, cfg->up_beta};
             [enc setComputePipelineState:p_situ_ind];
@@ -4516,6 +4535,7 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
             [enc dispatchThreadgroupsWithIndirectBuffer:scr
                                    indirectBufferOffset:ind_off + 3 * sizeof(uint32_t)
                                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            PROF_SYNC(t_situ);
 
             id<MTLComputePipelineState> p2 = metal_get_mm32_pso(L->w2_ggml_type);
             [enc setComputePipelineState:p2];
@@ -4524,6 +4544,7 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
             [enc dispatchThreadgroupsWithIndirectBuffer:scr
                                    indirectBufferOffset:ind_off + 6 * sizeof(uint32_t)
                                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            PROF_SYNC(t_p2);
 
             struct { int n_tok; int hidden; int k; } rp = {n_tok, hidden, k_act};
             [enc setComputePipelineState:p_reduce];
@@ -4534,16 +4555,24 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
             [enc setBytes:&rp length:sizeof(rp) atIndex:4];
             [enc dispatchThreads:MTLSizeMake((NSUInteger)hidden, (NSUInteger)n_tok, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            PROF_SYNC(t_red);
 
             size_t cur_in = g_pipe_cur_off[g_pipe_cur_idx];
             size_t cur_out = g_pipe_cur_off[1 - g_pipe_cur_idx];
             metal_core_encode_post_moe_ext((__bridge void *)enc, cfg, L->mlp_conv_w_buf, S->mlp_conv_hist, n_tok,
                                            (__bridge void *)g_batch_buf, cur_in, g_pipe_moe_off, cur_out);
+            PROF_SYNC(t_post);
             g_pipe_cur_idx = 1 - g_pipe_cur_idx;
         }
+        #undef PROF_SYNC
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
+        if (prof) {
+            printf("PROF_PIPE(%d layers, n=%d): pre=%.1fms prep=%.1fms p13=%.1fms situ=%.1fms p2=%.1fms red=%.1fms post=%.1fms\n",
+                   n_layers, n_tok, t_pre, t_prep, t_p13, t_situ, t_p2, t_red, t_post);
+            fflush(stdout);
+        }
         if (cmd.status != MTLCommandBufferStatusCompleted) {
             fprintf(stderr, "pipe_run_layers FAIL status=%ld err=%s\n", (long)cmd.status, cmd.error ? [[cmd.error localizedDescription] UTF8String] : "none");
             g_batch_fail = 10;

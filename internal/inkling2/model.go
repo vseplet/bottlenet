@@ -830,7 +830,7 @@ var ggufPrefillBatch = true
 
 // ggufPrefillChunk is the GGUF batch width. An expert is selected at most once
 // per token, so nb stays within METAL_GGUF_NB_MAX.
-var ggufPrefillChunk = 256
+var ggufPrefillChunk = 512
 
 // ggufBatchIndirectMoE selects the decode indirect MoE kernel per token.
 // The multi-token kernels are faster and are the default.
@@ -1567,8 +1567,9 @@ func (m *Model) Snapshot(maxBatch int) ModelSnapshot {
 		slots:    make([]slotSnapshot, len(m.caches)),
 	}
 	copyFlat := func(cs *ConvState) []float32 {
-		flat := cs.histBuf.Float32Slice()
-		out := make([]float32, len(flat))
+		n := (cs.kSize - 1) * cs.ch
+		flat := cs.histBuf.Float32Slice()[:n]
+		out := make([]float32, n)
 		copy(out, flat)
 		return out
 	}
@@ -1736,4 +1737,103 @@ func (m *Model) VerifyBatch(tokens []int) ([][]float32, [][4][]float32, error) {
 		}
 	}
 	return logitsAll, targets, nil
+}
+
+// VerifyBatchGPU runs B tokens through the GPU-resident pipe (if available) and
+// returns logits[0..B-1], falling back to VerifyBatch when GPU pipe is unavailable.
+func (m *Model) VerifyBatchGPU(tokens []int) ([][]float32, error) {
+	B := len(tokens)
+	if B == 0 {
+		return nil, fmt.Errorf("VerifyBatchGPU: empty tokens")
+	}
+	kind0 := m.layers[0].ExpertKind
+	if m.gpuCore == nil || m.c.ModelType != "inkling2_loop" || (kind0 != KindGGML && kind0 != KindNVFP4) || B > 256 {
+		logits, _, err := m.VerifyBatch(tokens)
+		return logits, err
+	}
+	if B == 1 {
+		l, err := m.Step(tokens[0])
+		if err != nil {
+			return nil, err
+		}
+		return [][]float32{l}, nil
+	}
+	t := m.c.Text
+	startPos := m.pos
+	curs := make([][]float32, B)
+	taus := make([]float32, B)
+	blockss := make([][][]float32, B)
+	for b := 0; b < B; b++ {
+		cur := make([]float32, t.HiddenSize)
+		if err := m.embed.ReadRow(tokens[b], cur); err != nil {
+			return nil, err
+		}
+		rmsNorm(cur, cur, m.embedNorm, t.NormEps)
+		curs[b] = cur
+		ratio := float64(startPos+b+1) / float64(t.LogScalingNFloor)
+		if ratio < 1.0 {
+			ratio = 1.0
+		}
+		taus[b] = float32(1.0) + t.LogScalingAlpha*float32(math.Log(ratio))
+	}
+	l := t.Loop
+	if err := m.gpuPipeBegin(curs, blockss); err != nil {
+		return nil, err
+	}
+	for il := 0; il < l.CoreStart; il++ {
+		if err := m.runGPUPipeLayer(true, 0, il, il, B, startPos, taus); err != nil {
+			return nil, err
+		}
+	}
+	m.gpuPipeSavePrelude()
+	for pass := 0; pass < l.NumPasses; pass++ {
+		if pass > 0 {
+			m.gpuPipeNextPass(true)
+		}
+		if !m.runGPUPipeCorePass(pass, B, startPos, taus) {
+			for ip := l.CoreStart; ip < l.CoreEnd; ip++ {
+				slot := ip
+				if pass > 0 {
+					slot = t.Layers + (pass-1)*(l.CoreEnd-l.CoreStart) + (ip - l.CoreStart)
+				}
+				if err := m.runGPUPipeLayer(false, pass, ip, slot, B, startPos, taus); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	for il := l.CoreEnd; il < t.Layers; il++ {
+		if err := m.runGPUPipeLayer(true, 0, il, il, B, startPos, taus); err != nil {
+			return nil, err
+		}
+	}
+	pipeCurs, allBlocks, err := m.gpuPipeEndAll(B)
+	if err != nil {
+		return nil, err
+	}
+	m.pos += B
+
+	finalHiddens := make([][]float32, B)
+	vocabPadded, _ := m.unembed.Shape()
+	logitsAll := make([][]float32, B)
+	for b := 0; b < B; b++ {
+		fh := attnResMix(allBlocks[b], pipeCurs[b], [][]float32{m.outputResQuery}, t.NormEps)[0]
+		rmsNorm(fh, fh, m.norm, t.NormEps)
+		finalHiddens[b] = fh
+		logitsAll[b] = make([]float32, vocabPadded)
+	}
+	if err := m.unembed.LinearBatch(finalHiddens, logitsAll); err != nil {
+		return nil, err
+	}
+	unpadded := t.UnpaddedVocabSize
+	if unpadded <= 0 || unpadded > vocabPadded {
+		unpadded = vocabPadded
+	}
+	for b := 0; b < B; b++ {
+		logitsAll[b] = logitsAll[b][:unpadded]
+		if capVal := t.FinalLogitSoftcapping; capVal > 0 {
+			fastSoftcap(logitsAll[b], capVal)
+		}
+	}
+	return logitsAll, nil
 }
