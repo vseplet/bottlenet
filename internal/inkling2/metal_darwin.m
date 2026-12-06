@@ -1560,6 +1560,9 @@ struct GPUExpertDesc {
             g_p_q2_0_mm32 = make_pipeline(lib, @"q2_0_mm32_id");
             g_p_ggml_mm32[16] = make_pipeline(lib, @"iq2_xxs_mm32_id");
             g_p_ggml_mm64[16] = make_pipeline(lib, @"iq2_xxs_mm64_id");
+            g_p_ggml_mm64[19] = make_pipeline(lib, @"iq1_s_mm64_id");
+            g_p_ggml_mm64[40] = make_pipeline(lib, @"ggml_nvfp4_mm64_id");
+            g_p_ggml_mm64[42] = make_pipeline(lib, @"q2_0_mm64_id");
             g_p_ggml_mm32[17] = make_pipeline(lib, @"iq2_xs_mm32_id");
             g_p_ggml_mm32[19] = g_p_iq1_s_mm32;
             g_p_ggml_mm32[22] = make_pipeline(lib, @"iq2_s_mm32_id");
