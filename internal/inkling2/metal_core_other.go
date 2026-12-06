@@ -12,6 +12,14 @@ func (m *Model) runGPUCorePasses(cur []float32, blocks [][]float32, pos int, tau
 	return nil, nil, false
 }
 
+func (m *Model) runGPUOuterPass(startLayer, endLayer int, cur []float32, blocks [][]float32, pos int, tau float32) ([]float32, [][]float32, bool) {
+	return nil, nil, false
+}
+
+func (m *Model) runGPUPipeOuterPass(startLayer, endLayer, B, startPos int, taus []float32) bool {
+	return false
+}
+
 func (m *Model) runGPUOuterAttnRouter(slot, phys int, cur []float32, blocks *[][]float32, pos int, tau float32,
 	ffnInpOut, normedOut []float32) ([]int, []float32, bool) {
 	return nil, nil, false

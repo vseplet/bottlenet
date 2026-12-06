@@ -2556,22 +2556,24 @@ static void enc_l2clip(id<MTLComputeCommandEncoder> enc,
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-int metal_core_run_passes(const GPUCoreConfig *cfg,
-                          const GPUCoreLayer *layers,
-                          const GPUCoreSlot *slots,
-                          void **expert_res_handles,
-                          int n_expert_res,
-                          const float *cur_in,
-                          const float *prelude_blocks,
-                          int n_prelude_blocks,
-                          int pos,
-                          float tau,
-                          float *cur_out,
-                          float *blocks_out,
-                          int *out_n_blocks,
-                          float *cap23_out,
-                          float *cap41_out) {
-    if (!g_core_ready) return 0;
+static int metal_core_run_passes_ex(const GPUCoreConfig *cfg,
+                                     const GPUCoreLayer *layers,
+                                     const GPUCoreSlot *slots,
+                                     int n_layers,
+                                     int num_passes,
+                                     void **expert_res_handles,
+                                     int n_expert_res,
+                                     const float *cur_in,
+                                     const float *prelude_blocks,
+                                     int n_prelude_blocks,
+                                     int pos,
+                                     float tau,
+                                     float *cur_out,
+                                     float *blocks_out,
+                                     int *out_n_blocks,
+                                     float *cap23_out,
+                                     float *cap41_out) {
+    if (!g_core_ready || n_layers <= 0 || num_passes <= 0) return 0;
     int hidden = cfg->hidden;
     int heads = cfg->heads;
     int kv_heads = cfg->kv_heads;
@@ -2581,7 +2583,6 @@ int metal_core_run_passes(const GPUCoreConfig *cfg,
     int r_dim = heads * cfg->d_rel;
     int k_act = cfg->active_experts;
     int inter = cfg->inter;
-    int n_core = cfg->core_end - cfg->core_start;
     size_t hidden_b = (size_t)hidden * sizeof(float);
 
     // Workspace layout inside g_ws_buf (all 256-byte aligned)
@@ -2658,7 +2659,7 @@ int metal_core_run_passes(const GPUCoreConfig *cfg,
         id<MTLComputePipelineState> p_wsum = metal_get_wsum_pso();
         id<MTLComputePipelineState> p_bf16_attn = metal_get_attn_pso();
 
-        for (int pass = 0; pass < cfg->num_passes; pass++) {
+        for (int pass = 0; pass < num_passes; pass++) {
             if (pass > 0) {
                 int bank_start = n_prelude_blocks + 1;
                 n_bank = n_blocks - bank_start;
@@ -2678,9 +2679,9 @@ int metal_core_run_passes(const GPUCoreConfig *cfg,
                 n_blocks = n_prelude_blocks;
             }
 
-            for (int li = 0; li < n_core; li++) {
+            for (int li = 0; li < n_layers; li++) {
                 const GPUCoreLayer *L = &layers[li];
-                const GPUCoreSlot *S = &slots[pass * n_core + li];
+                const GPUCoreSlot *S = &slots[pass * n_layers + li];
                 int has_msg = (pass > 0);
                 if (cap23_out && pass == 1 && li == 5) {
                     enc_copy(enc, g_ws_buf, cur_off, g_ws_buf, cap23_off, hidden);
@@ -3004,6 +3005,50 @@ int metal_core_run_passes(const GPUCoreConfig *cfg,
     if (cap41_out) memcpy(cap41_out, ws + cap41_off, hidden_b);
     *out_n_blocks = n_blocks;
     return 1;
+}
+
+int metal_core_run_passes(const GPUCoreConfig *cfg,
+                          const GPUCoreLayer *layers,
+                          const GPUCoreSlot *slots,
+                          void **expert_res_handles,
+                          int n_expert_res,
+                          const float *cur_in,
+                          const float *prelude_blocks,
+                          int n_prelude_blocks,
+                          int pos,
+                          float tau,
+                          float *cur_out,
+                          float *blocks_out,
+                          int *out_n_blocks,
+                          float *cap23_out,
+                          float *cap41_out) {
+    int n_core = cfg->core_end - cfg->core_start;
+    return metal_core_run_passes_ex(cfg, layers, slots, n_core, cfg->num_passes,
+                                    expert_res_handles, n_expert_res,
+                                    cur_in, prelude_blocks, n_prelude_blocks,
+                                    pos, tau, cur_out, blocks_out, out_n_blocks,
+                                    cap23_out, cap41_out);
+}
+
+int metal_core_run_linear_layers(const GPUCoreConfig *cfg,
+                                 const GPUCoreLayer *layers,
+                                 const GPUCoreSlot *slots,
+                                 int n_layers,
+                                 void **expert_res_handles,
+                                 int n_expert_res,
+                                 const float *cur_in,
+                                 const float *blocks_in,
+                                 int n_blocks_in,
+                                 int pos,
+                                 float tau,
+                                 float *cur_out,
+                                 float *blocks_out,
+                                 int *out_n_blocks) {
+    return metal_core_run_passes_ex(cfg, layers, slots, n_layers, 1,
+                                    expert_res_handles, n_expert_res,
+                                    cur_in, blocks_in, n_blocks_in,
+                                    pos, tau, cur_out, blocks_out, out_n_blocks,
+                                    NULL, NULL);
 }
 
 int metal_outer_attn_router(const GPUCoreConfig *cfg,
@@ -4425,20 +4470,20 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
                                const float *taus,
                                int has_msg) {
     if (!g_core_ready || !g_batch_buf || !g_cp_moe_prep || !g_cp_moe_gather || !cfg || !layers || !slots ||
-        n_layers <= 0 || n_tok <= 0 || n_tok > 1024 || !taus) return 0;
+        n_layers <= 0 || n_tok <= 0 || n_tok > 1024 || !taus) { g_batch_fail = 11; return 0; }
     id<MTLComputePipelineState> p_situ_ind = metal_get_situ_ind_pso();
     id<MTLComputePipelineState> p_reduce = metal_get_moe_reduce_pso();
     id<MTLBuffer> fp8_lut = metal_get_fp8_lut();
-    if (!p_situ_ind || !p_reduce) return 0;
+    if (!p_situ_ind || !p_reduce) { g_batch_fail = 12; return 0; }
     for (int i = 0; i < n_layers; i++) {
-        if (!layers[i].expert_table_buf || !layers[i].mlp_conv_w_buf || !slots[i].mlp_conv_hist) return 0;
-        if (!metal_get_mm32_pso(layers[i].w13_ggml_type) || !metal_get_mm32_pso(layers[i].w2_ggml_type)) return 0;
+        if (!layers[i].expert_table_buf || !layers[i].mlp_conv_w_buf || !slots[i].mlp_conv_hist) { g_batch_fail = 13; return 0; }
+        if (!metal_get_mm32_pso(layers[i].w13_ggml_type) || !metal_get_mm32_pso(layers[i].w2_ggml_type)) { g_batch_fail = 14; return 0; }
     }
     int hidden = cfg->hidden;
     int inter = cfg->inter;
     int k_act = cfg->active_experts;
     int n_exp = cfg->experts;
-    if (n_exp <= 0 || n_exp > 128 || (hidden & 3)) return 0;
+    if (n_exp <= 0 || n_exp > 128 || (hidden & 3)) { g_batch_fail = 15; return 0; }
     int sum_nb_max = n_tok * k_act;
     int max_tiles = n_exp + (sum_nb_max >> 5) + 4;
 
@@ -4456,7 +4501,7 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
     size_t need = align256c(w2_off + (size_t)sum_nb_max * (size_t)hidden * sizeof(float));
 
     id<MTLBuffer> scr = metal_get_gguf_scratch_buf(need);
-    if (!scr) return 0;
+    if (!scr) { g_batch_fail = 16; return 0; }
     uint64_t scr_addr = [scr gpuAddress];
 
     int prof = getenv("INKLING_PROF_PIPE") != NULL;
@@ -4485,6 +4530,7 @@ int metal_core_pipe_run_layers(const GPUCoreConfig *cfg,
             double t0 = prof ? CFAbsoluteTimeGetCurrent() : 0;
             if (!metal_core_pre_moe_ex(cfg, L, S, NULL, 0, n_tok, pos0, taus, 1, has_msg, enc,
                                          NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL)) {
+                g_batch_fail = 17;
                 [enc endEncoding];
                 return 0;
             }

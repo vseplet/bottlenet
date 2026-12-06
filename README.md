@@ -1,2 +1,3 @@
 # bottlenet
-GLM-4.7-FP8 on 4GB RAM
+
+Inference engine for Inkling-2-Mini.

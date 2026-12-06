@@ -18,14 +18,16 @@ import (
 )
 
 type gpuCoreState struct {
-	ready       bool
-	cfg         C.GPUCoreConfig
-	layers      []C.GPUCoreLayer
-	outerLayers []C.GPUCoreLayer
-	outerReady  []bool
-	slots       []C.GPUCoreSlot
-	resHandles  []unsafe.Pointer
-	ownedBufs   []*SharedBuf // keep all uploaded 1D weight / expert-table SharedBufs alive
+	ready           bool
+	cfg             C.GPUCoreConfig
+	layers          []C.GPUCoreLayer
+	outerLayers     []C.GPUCoreLayer
+	outerReady      []bool
+	outerFusedReady []bool
+	outerSlots      []C.GPUCoreSlot
+	slots           []C.GPUCoreSlot
+	resHandles      []unsafe.Pointer
+	ownedBufs       []*SharedBuf // keep all uploaded 1D weight / expert-table SharedBufs alive
 }
 
 func uploadF32Shared(s []float32, owned *[]*SharedBuf) unsafe.Pointer {
@@ -121,10 +123,12 @@ func (m *Model) initGPUCore() {
 			up_beta:             C.float(t.MLPUpSoftcap),
 			route_scale:         C.float(t.RouteScale),
 		},
-		layers:      make([]C.GPUCoreLayer, nCore),
-		outerLayers: make([]C.GPUCoreLayer, t.Layers),
-		outerReady:  make([]bool, t.Layers),
-		slots:       make([]C.GPUCoreSlot, l.NumPasses*nCore),
+		layers:          make([]C.GPUCoreLayer, nCore),
+		outerLayers:     make([]C.GPUCoreLayer, t.Layers),
+		outerReady:      make([]bool, t.Layers),
+		outerFusedReady: make([]bool, t.Layers),
+		outerSlots:      make([]C.GPUCoreSlot, t.Layers),
+		slots:           make([]C.GPUCoreSlot, l.NumPasses*nCore),
 	}
 
 	// Build GPUCoreLayer descriptors for all outer layers (Attention + Router on GPU!)
@@ -169,6 +173,77 @@ func (m *Model) initGPUCore() {
 		gl.wo, ok4 = makeMatRef(aw.WO)
 		gl.router, ok5 = makeMatRef(lw.Router)
 		if ok1 && ok2 && ok3 && ok4 && ok5 {
+			// If all outer experts for this layer are pinned in Metal RAM, build expert_table_buf for fused GPU pass.
+			if (lw.ExpertKind == KindGGML || lw.ExpertKind == KindBF16 || lw.ExpertKind == KindNVFP4) && len(lw.Experts) > 0 {
+				gl.expert_kind = C.int(lw.ExpertKind)
+				gl.w13_ggml_type = C.int(lw.Experts[0].W13.GGMLType())
+				gl.w2_ggml_type = C.int(lw.Experts[0].W2.GGMLType())
+				descBytes := len(lw.Experts) * int(unsafe.Sizeof(C.GPUExpertDesc{}))
+				etbl := allocSharedBuf(descBytes)
+				if etbl.IsMetal() {
+					descs := unsafe.Slice((*C.GPUExpertDesc)(unsafe.Pointer(&etbl.data[0])), len(lw.Experts))
+					allPinned := true
+					var layerRes []unsafe.Pointer
+					for eid, ep := range lw.Experts {
+						w13r, eok1 := makeMatRef(ep.W13)
+						w2r, eok2 := makeMatRef(ep.W2)
+						if !eok1 || !eok2 {
+							allPinned = false
+							break
+						}
+						descs[eid] = C.GPUExpertDesc{
+							w13_raw: C.metal_buf_gpu_addr(w13r.raw_buf),
+							w13_sc:  C.metal_buf_gpu_addr(w13r.scale_buf),
+							w2_raw:  C.metal_buf_gpu_addr(w2r.raw_buf),
+							w2_sc:   C.metal_buf_gpu_addr(w2r.scale_buf),
+							w13_gs:  w13r.global_scale,
+							w2_gs:   w2r.global_scale,
+						}
+						layerRes = append(layerRes, w13r.raw_buf, w2r.raw_buf)
+						if w13r.scale_buf != nil {
+							layerRes = append(layerRes, w13r.scale_buf)
+						}
+						if w2r.scale_buf != nil {
+							layerRes = append(layerRes, w2r.scale_buf)
+						}
+					}
+					if allPinned {
+						st.ownedBufs = append(st.ownedBufs, etbl)
+						gl.expert_table_buf = etbl.handle
+						st.resHandles = append(st.resHandles, layerRes...)
+						st.outerFusedReady[phys] = true
+						lc := m.caches[phys]
+						ac := lc.Attn
+						if ac.KConv.histBuf.IsMetal() && ac.VConv.histBuf.IsMetal() &&
+							ac.AttnConv.histBuf.IsMetal() && lc.MLPConv.histBuf.IsMetal() {
+							var kBuf, vBuf *SharedBuf
+							var isQ4 C.int
+							if ac.KVQ4Bytes > 0 {
+								kBuf, vBuf = ac.kq4Buf, ac.vq4Buf
+								isQ4 = 1
+							} else {
+								kBuf, vBuf = ac.kBuf, ac.vBuf
+							}
+							if kBuf.IsMetal() && vBuf.IsMetal() {
+								st.outerSlots[phys] = C.GPUCoreSlot{
+									k_conv_hist:    ac.KConv.histBuf.handle,
+									v_conv_hist:    ac.VConv.histBuf.handle,
+									attn_conv_hist: ac.AttnConv.histBuf.handle,
+									mlp_conv_hist:  lc.MLPConv.histBuf.handle,
+									kv_k_buf:       kBuf.handle,
+									kv_v_buf:       vBuf.handle,
+									is_q4:          isQ4,
+									kv_q4_bytes:    C.int(ac.KVQ4Bytes),
+								}
+							} else {
+								st.outerFusedReady[phys] = false
+							}
+						} else {
+							st.outerFusedReady[phys] = false
+						}
+					}
+				}
+			}
 			st.outerLayers[phys] = gl
 			st.outerReady[phys] = true
 		}
@@ -283,6 +358,18 @@ func (m *Model) initGPUCore() {
 		}
 		gl.expert_table_buf = etbl.handle
 		st.layers[li] = gl
+		for pass := 0; pass < l.NumPasses; pass++ {
+			slot := phys
+			if pass > 0 {
+				slot = t.Layers + (pass-1)*nCore + li
+			}
+			lc := m.caches[slot]
+			ac := lc.Attn
+			st.slots[pass*nCore+li].k_conv_hist = ac.KConv.histBuf.handle
+			st.slots[pass*nCore+li].v_conv_hist = ac.VConv.histBuf.handle
+			st.slots[pass*nCore+li].attn_conv_hist = ac.AttnConv.histBuf.handle
+			st.slots[pass*nCore+li].mlp_conv_hist = lc.MLPConv.histBuf.handle
+		}
 	}
 
 	st.ready = true
@@ -402,6 +489,73 @@ func (m *Model) runGPUCorePasses(cur []float32, blocks [][]float32, pos int, tau
 		&outNBlocks,
 		cap23Ptr,
 		cap41Ptr,
+	)
+	if ok == 0 {
+		return nil, nil, false
+	}
+	nb := int(outNBlocks)
+	outBlocks := make([][]float32, nb)
+	for i := 0; i < nb; i++ {
+		outBlocks[i] = blocksFlat[i*dim : (i+1)*dim]
+	}
+	return curOut, outBlocks, true
+}
+
+func (m *Model) runGPUOuterPass(startLayer, endLayer int, cur []float32, blocks [][]float32, pos int, tau float32) ([]float32, [][]float32, bool) {
+	st := m.gpuCore
+	if st == nil || !st.ready || startLayer < 0 || endLayer > len(st.outerLayers) || startLayer >= endLayer {
+		return nil, nil, false
+	}
+	for phys := startLayer; phys < endLayer; phys++ {
+		if !st.outerFusedReady[phys] {
+			return nil, nil, false
+		}
+	}
+	for phys := startLayer; phys < endLayer; phys++ {
+		ac := m.caches[phys].Attn
+		if ac.KVQ4Bytes > 0 {
+			ac.EnsureQ4Cap(pos)
+			st.outerSlots[phys].kv_k_buf = ac.kq4Buf.handle
+			st.outerSlots[phys].kv_v_buf = ac.vq4Buf.handle
+		} else if !ac.IsSWA {
+			ac.EnsureBF16Cap(pos)
+			st.outerSlots[phys].kv_k_buf = ac.kBuf.handle
+			st.outerSlots[phys].kv_v_buf = ac.vBuf.handle
+		}
+		ac.Len = pos + 1
+	}
+	dim := m.c.Text.HiddenSize
+	var blocksPtr *C.float
+	if len(blocks) > 0 {
+		flat := make([]float32, len(blocks)*dim)
+		for i, b := range blocks {
+			copy(flat[i*dim:(i+1)*dim], b)
+		}
+		blocksPtr = (*C.float)(unsafe.Pointer(&flat[0]))
+	}
+	curOut := make([]float32, dim)
+	blocksFlat := make([]float32, 16*dim)
+	var outNBlocks C.int
+	var resPtr *unsafe.Pointer
+	if len(st.resHandles) > 0 {
+		resPtr = &st.resHandles[0]
+	}
+	nLayers := endLayer - startLayer
+	ok := C.metal_core_run_linear_layers(
+		&st.cfg,
+		&st.outerLayers[startLayer],
+		&st.outerSlots[startLayer],
+		C.int(nLayers),
+		resPtr,
+		C.int(len(st.resHandles)),
+		(*C.float)(unsafe.Pointer(&cur[0])),
+		blocksPtr,
+		C.int(len(blocks)),
+		C.int(pos),
+		C.float(tau),
+		(*C.float)(unsafe.Pointer(&curOut[0])),
+		(*C.float)(unsafe.Pointer(&blocksFlat[0])),
+		&outNBlocks,
 	)
 	if ok == 0 {
 		return nil, nil, false
@@ -1005,6 +1159,7 @@ func (m *Model) runGPUPipeLayer(isOuter bool, pass, phys, slot int, B int, start
 func (m *Model) runGPUPipeCorePass(pass, B, startPos int, taus []float32) bool {
 	st := m.gpuCore
 	if st == nil || !st.ready || len(st.layers) == 0 {
+		fmt.Printf("DEBUG corePass nil/ready=%v len=%d\n", st != nil && st.ready, len(st.layers))
 		return false
 	}
 	l := m.c.Text.Loop
@@ -1044,10 +1199,51 @@ func (m *Model) runGPUPipeCorePass(pass, B, startPos int, taus []float32) bool {
 	if pass > 0 {
 		hasMsg = 1
 	}
-	return C.metal_core_pipe_run_layers(
+	ok := C.metal_core_pipe_run_layers(
 		&st.cfg, &st.layers[0], &st.slots[pass*nCore], C.int(nCore),
 		resPtr, C.int(len(st.resHandles)),
 		C.int(B), C.int(startPos), (*C.float)(unsafe.Pointer(&taus[0])), hasMsg,
+	)
+	return ok != 0
+}
+
+func (m *Model) runGPUPipeOuterPass(startLayer, endLayer, B, startPos int, taus []float32) bool {
+	st := m.gpuCore
+	if st == nil || !st.ready || startLayer < 0 || endLayer > len(st.outerLayers) || startLayer >= endLayer {
+		return false
+	}
+	for phys := startLayer; phys < endLayer; phys++ {
+		if !st.outerFusedReady[phys] || m.layers[phys].ExpertKind != KindGGML {
+			return false
+		}
+	}
+	last := startPos + B - 1
+	for phys := startLayer; phys < endLayer; phys++ {
+		ac := m.caches[phys].Attn
+		if ac.KVQ4Bytes > 0 {
+			ac.EnsureQ4Cap(last)
+			st.outerSlots[phys].kv_k_buf = ac.kq4Buf.handle
+			st.outerSlots[phys].kv_v_buf = ac.vq4Buf.handle
+			st.outerSlots[phys].is_q4 = 1
+			st.outerSlots[phys].kv_q4_bytes = C.int(ac.KVQ4Bytes)
+		} else {
+			if !ac.IsSWA {
+				ac.EnsureBF16Cap(last)
+			}
+			st.outerSlots[phys].kv_k_buf = ac.kBuf.handle
+			st.outerSlots[phys].kv_v_buf = ac.vBuf.handle
+			st.outerSlots[phys].is_q4 = 0
+		}
+		ac.Len = last + 1
+	}
+	var resPtr *unsafe.Pointer
+	if len(st.resHandles) > 0 {
+		resPtr = &st.resHandles[0]
+	}
+	return C.metal_core_pipe_run_layers(
+		&st.cfg, &st.outerLayers[startLayer], &st.outerSlots[startLayer], C.int(endLayer-startLayer),
+		resPtr, C.int(len(st.resHandles)),
+		C.int(B), C.int(startPos), (*C.float)(unsafe.Pointer(&taus[0])), 0,
 	) != 0
 }
 

@@ -365,9 +365,25 @@ func (m *Model) ConfigureMemory(budgetBytes int64) error {
 		used += m.unembed.Bytes()
 	}
 
-	// Pin looped core experts first (they execute 3x per token).
+	// Pin looped core experts first (they execute 3x per token), then outer experts if budget allows.
 	if m.c.ModelType == "inkling2_loop" {
 		for il := m.c.Text.Loop.CoreStart; il < m.c.Text.Loop.CoreEnd; il++ {
+			for _, ep := range m.layers[il].Experts {
+				if used+ep.W13.Bytes()+ep.W2.Bytes() > budgetBytes {
+					break
+				}
+				if err := pin(ep.W13); err != nil {
+					return err
+				}
+				if err := pin(ep.W2); err != nil {
+					return err
+				}
+			}
+		}
+		for il := 0; il < m.c.Text.Layers; il++ {
+			if il >= m.c.Text.Loop.CoreStart && il < m.c.Text.Loop.CoreEnd {
+				continue
+			}
 			for _, ep := range m.layers[il].Experts {
 				if used+ep.W13.Bytes()+ep.W2.Bytes() > budgetBytes {
 					break
@@ -718,7 +734,7 @@ func (m *Model) stepCore(token int, computeLogits bool) ([]float32, error) {
 
 	var blocks [][]float32
 	if m.c.ModelType != "inkling2_loop" {
-		for il := 0; il < t.Layers; il++ {
+		for il := 0; il < m.c.Text.Layers; il++ {
 			var err error
 			if cur, err = m.runLayer(il, il, cur, &blocks, nil, pos, tau); err != nil {
 				return nil, err
@@ -726,13 +742,24 @@ func (m *Model) stepCore(token int, computeLogits bool) ([]float32, error) {
 		}
 	} else {
 		l := t.Loop
-		for il := 0; il < l.CoreStart; il++ {
-			if m.CaptureTargets && il == 5 {
-				m.LastTargets[0] = append(m.LastTargets[0][:0], cur...)
+		outerPreOK := false
+		if !m.CaptureTargets {
+			tOuter0 := time.Now()
+			if nextCur, nextBlocks, ok := m.runGPUOuterPass(0, l.CoreStart, cur, blocks, pos, tau); ok {
+				cur, blocks = nextCur, nextBlocks
+				m.Prof.MoEOuter += time.Since(tOuter0)
+				outerPreOK = true
 			}
-			var err error
-			if cur, err = m.runLayer(il, il, cur, &blocks, nil, pos, tau); err != nil {
-				return nil, err
+		}
+		if !outerPreOK {
+			for il := 0; il < l.CoreStart; il++ {
+				if m.CaptureTargets && il == 5 {
+					m.LastTargets[0] = append(m.LastTargets[0][:0], cur...)
+				}
+				var err error
+				if cur, err = m.runLayer(il, il, cur, &blocks, nil, pos, tau); err != nil {
+					return nil, err
+				}
 			}
 		}
 		var cap23, cap41 []float32
@@ -780,10 +807,16 @@ func (m *Model) stepCore(token int, computeLogits bool) ([]float32, error) {
 				}
 			}
 		}
-		for il := l.CoreEnd; il < t.Layers; il++ {
-			var err error
-			if cur, err = m.runLayer(il, il, cur, &blocks, nil, pos, tau); err != nil {
-				return nil, err
+		tOuter1 := time.Now()
+		if nextCur, nextBlocks, ok := m.runGPUOuterPass(l.CoreEnd, t.Layers, cur, blocks, pos, tau); ok {
+			cur, blocks = nextCur, nextBlocks
+			m.Prof.MoEOuter += time.Since(tOuter1)
+		} else {
+			for il := l.CoreEnd; il < t.Layers; il++ {
+				var err error
+				if cur, err = m.runLayer(il, il, cur, &blocks, nil, pos, tau); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -969,7 +1002,7 @@ func (m *Model) PrefillContext(ctx context.Context, tokens []int, tick func(done
 		}
 
 		if m.c.ModelType != "inkling2_loop" {
-			for il := 0; il < t.Layers; il++ {
+			for il := 0; il < m.c.Text.Layers; il++ {
 				var err error
 				if curs, err = m.runLayerBatch(il, il, curs, blockss, nil, startPos, taus); err != nil {
 					return nil, err
@@ -983,9 +1016,11 @@ func (m *Model) PrefillContext(ctx context.Context, tokens []int, tick func(done
 				if err := m.gpuPipeBegin(curs, blockss); err != nil {
 					return nil, err
 				}
-				for il := 0; il < l.CoreStart; il++ {
-					if err := m.runGPUPipeLayer(true, 0, il, il, B, startPos, taus); err != nil {
-						return nil, err
+				if !m.runGPUPipeOuterPass(0, l.CoreStart, B, startPos, taus) {
+					for il := 0; il < l.CoreStart; il++ {
+						if err := m.runGPUPipeLayer(true, 0, il, il, B, startPos, taus); err != nil {
+							return nil, err
+						}
 					}
 				}
 				m.logPhase(start, len(tokens), chunkIdx, nChunks, fmt.Sprintf("outer 0-%d", l.CoreStart-1), phaseAt)
@@ -1009,9 +1044,11 @@ func (m *Model) PrefillContext(ctx context.Context, tokens []int, tick func(done
 					m.logPhase(start, len(tokens), chunkIdx, nChunks, fmt.Sprintf("core pass %d/%d", pass+1, l.NumPasses), phaseAt)
 					phaseAt = time.Now()
 				}
-				for il := l.CoreEnd; il < t.Layers; il++ {
-					if err := m.runGPUPipeLayer(true, 0, il, il, B, startPos, taus); err != nil {
-						return nil, err
+				if !m.runGPUPipeOuterPass(l.CoreEnd, t.Layers, B, startPos, taus) {
+					for il := l.CoreEnd; il < t.Layers; il++ {
+						if err := m.runGPUPipeLayer(true, 0, il, il, B, startPos, taus); err != nil {
+							return nil, err
+						}
 					}
 				}
 				m.logPhase(start, len(tokens), chunkIdx, nChunks, fmt.Sprintf("outer %d-%d", l.CoreEnd, t.Layers-1), phaseAt)
@@ -1780,9 +1817,11 @@ func (m *Model) VerifyBatchGPU(tokens []int) ([][]float32, error) {
 	if err := m.gpuPipeBegin(curs, blockss); err != nil {
 		return nil, err
 	}
-	for il := 0; il < l.CoreStart; il++ {
-		if err := m.runGPUPipeLayer(true, 0, il, il, B, startPos, taus); err != nil {
-			return nil, err
+	if !m.runGPUPipeOuterPass(0, l.CoreStart, B, startPos, taus) {
+		for il := 0; il < l.CoreStart; il++ {
+			if err := m.runGPUPipeLayer(true, 0, il, il, B, startPos, taus); err != nil {
+				return nil, err
+			}
 		}
 	}
 	m.gpuPipeSavePrelude()
@@ -1802,9 +1841,11 @@ func (m *Model) VerifyBatchGPU(tokens []int) ([][]float32, error) {
 			}
 		}
 	}
-	for il := l.CoreEnd; il < t.Layers; il++ {
-		if err := m.runGPUPipeLayer(true, 0, il, il, B, startPos, taus); err != nil {
-			return nil, err
+	if !m.runGPUPipeOuterPass(l.CoreEnd, t.Layers, B, startPos, taus) {
+		for il := l.CoreEnd; il < t.Layers; il++ {
+			if err := m.runGPUPipeLayer(true, 0, il, il, B, startPos, taus); err != nil {
+				return nil, err
+			}
 		}
 	}
 	pipeCurs, allBlocks, err := m.gpuPipeEndAll(B)

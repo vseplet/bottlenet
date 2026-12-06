@@ -118,6 +118,21 @@ int metal_core_run_passes(const GPUCoreConfig *cfg,
                           float *cap23_out,             // [hidden] or NULL
                           float *cap41_out);            // [hidden] or NULL
 
+int metal_core_run_linear_layers(const GPUCoreConfig *cfg,
+                                 const GPUCoreLayer *layers,   // length = n_layers
+                                 const GPUCoreSlot *slots,     // length = n_layers
+                                 int n_layers,
+                                 void **expert_res_handles,
+                                 int n_expert_res,
+                                 const float *cur_in,          // [hidden]
+                                 const float *blocks_in,       // [n_blocks_in * hidden]
+                                 int n_blocks_in,
+                                 int pos,
+                                 float tau,
+                                 float *cur_out,               // [hidden]
+                                 float *blocks_out,            // [out_n_blocks * hidden]
+                                 int *out_n_blocks);
+
 // Batch core layer. Each token runs the fused decode encoders, including
 // indirect MoE, in order. curs come back after the MLP short-conv residual.
 // Returns 0 without submitting on bad args.
