@@ -1322,20 +1322,34 @@ struct AttnBatchParams {
             int qi = tid >> 3; \
             int di = (tid & 7) * 16; \
             float a = alpha_tg[qi]; \
-            for (int j = 0; j < 16; j++) otile[qi][di + j] *= a; \
+            if (a != 1.0f) { \
+                for (int j = 0; j < 16; j += 4) { \
+                    *(threadgroup float4 *)(&otile[qi][di + j]) *= a; \
+                } \
+            } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
-        for (int dp = 0; dp < 8; dp++) { \
-            int d_col = d_sg * 64 + dp * 8; \
-            simdgroup_float8x8 o_acc; \
-            simdgroup_load(o_acc, &otile[q_sg * 8][d_col], 128, 0, false); \
-            for (int kk = 0; kk < 32; kk += 8) { \
-                simdgroup_half8x8 ma, mb; \
-                simdgroup_load(ma, &ptile[q_sg][0][kk], 32, 0, false); \
-                simdgroup_load(mb, &kvtile[kk][d_col], 128, 0, false); \
-                simdgroup_multiply_accumulate(o_acc, ma, mb, o_acc); \
+        { \
+            simdgroup_half8x8 ma0, ma1, ma2, ma3; \
+            simdgroup_load(ma0, &ptile[q_sg][0][0], 32, 0, false); \
+            simdgroup_load(ma1, &ptile[q_sg][0][8], 32, 0, false); \
+            simdgroup_load(ma2, &ptile[q_sg][0][16], 32, 0, false); \
+            simdgroup_load(ma3, &ptile[q_sg][0][24], 32, 0, false); \
+            for (int dp = 0; dp < 8; dp++) { \
+                int d_col = d_sg * 64 + dp * 8; \
+                simdgroup_float8x8 o_acc; \
+                simdgroup_half8x8 mb; \
+                simdgroup_load(o_acc, &otile[q_sg * 8][d_col], 128, 0, false); \
+                simdgroup_load(mb, &kvtile[0][d_col], 128, 0, false); \
+                simdgroup_multiply_accumulate(o_acc, ma0, mb, o_acc); \
+                simdgroup_load(mb, &kvtile[8][d_col], 128, 0, false); \
+                simdgroup_multiply_accumulate(o_acc, ma1, mb, o_acc); \
+                simdgroup_load(mb, &kvtile[16][d_col], 128, 0, false); \
+                simdgroup_multiply_accumulate(o_acc, ma2, mb, o_acc); \
+                simdgroup_load(mb, &kvtile[24][d_col], 128, 0, false); \
+                simdgroup_multiply_accumulate(o_acc, ma3, mb, o_acc); \
+                simdgroup_store(o_acc, &otile[q_sg * 8][d_col], 128, 0, false); \
             } \
-            simdgroup_store(o_acc, &otile[q_sg * 8][d_col], 128, 0, false); \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
@@ -1400,13 +1414,10 @@ kernel void bf16_attn_batch(
                 for (int j = 0; j < 32; j += 4) {
                     ushort4 v4 = *(device const ushort4 *)(vv + j);
                     float4 vf = as_type<float4>(uint4(v4) << 16);
-                    kvtile[ki][di + j + 0] = half(vf.x);
-                    kvtile[ki][di + j + 1] = half(vf.y);
-                    kvtile[ki][di + j + 2] = half(vf.z);
-                    kvtile[ki][di + j + 3] = half(vf.w);
+                    *(threadgroup half4 *)(&kvtile[ki][di + j]) = half4(vf);
                 }
             } else {
-                for (int j = 0; j < 32; j++) kvtile[ki][di + j] = 0.0h;
+                for (int j = 0; j < 32; j += 4) *(threadgroup half4 *)(&kvtile[ki][di + j]) = half4(0.0h);
             }
         }
     );
@@ -1461,17 +1472,22 @@ kernel void q4_attn_batch(
                 device const uchar *vb = v_cache + (size_t)kp_pos * kv_stride + (size_t)kvh * head_bytes + (size_t)blk * 18;
                 half vhd = *(device const half *)vb;
                 device const ushort *vs = (device const ushort *)(vb + 2);
-                for (int j = 0; j < 8; j++) {
-                    ushort w = vs[j];
-                    uchar q0b = uchar(w & 0xFF);
-                    uchar q1b = uchar(w >> 8);
-                    kvtile[ki][di + j * 2 + 0] = half(int(q0b & 15) - 8) * vhd;
-                    kvtile[ki][di + j * 2 + 1] = half(int(q1b & 15) - 8) * vhd;
-                    kvtile[ki][di + 16 + j * 2 + 0] = half(int(q0b >> 4) - 8) * vhd;
-                    kvtile[ki][di + 16 + j * 2 + 1] = half(int(q1b >> 4) - 8) * vhd;
+                for (int j = 0; j < 8; j += 2) {
+                    ushort w0 = vs[j];
+                    ushort w1 = vs[j + 1];
+                    uchar q0a = uchar(w0 & 0xFF);
+                    uchar q1a = uchar(w0 >> 8);
+                    uchar q0b = uchar(w1 & 0xFF);
+                    uchar q1b = uchar(w1 >> 8);
+                    *(threadgroup half4 *)(&kvtile[ki][di + j * 2]) = half4(
+                        int(q0a & 15) - 8, int(q1a & 15) - 8,
+                        int(q0b & 15) - 8, int(q1b & 15) - 8) * vhd;
+                    *(threadgroup half4 *)(&kvtile[ki][di + 16 + j * 2]) = half4(
+                        int(q0a >> 4) - 8, int(q1a >> 4) - 8,
+                        int(q0b >> 4) - 8, int(q1b >> 4) - 8) * vhd;
                 }
             } else {
-                for (int j = 0; j < 32; j++) kvtile[ki][di + j] = 0.0h;
+                for (int j = 0; j < 32; j += 4) *(threadgroup half4 *)(&kvtile[ki][di + j]) = half4(0.0h);
             }
         }
     );
