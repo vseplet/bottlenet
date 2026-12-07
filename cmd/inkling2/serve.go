@@ -972,7 +972,7 @@ func (s *apiServer) handleChatCompletions(w http.ResponseWriter, r *http.Request
 	if req.PresencePenalty != nil {
 		presencePenalty = *req.PresencePenalty
 	}
-	temp := 0.0
+	temp := 0.6
 	if req.Temperature != nil {
 		temp = *req.Temperature
 	}
